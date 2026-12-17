@@ -69,7 +69,8 @@ jobs:
           OLLAMA_HOST: 127.0.0.1:11447
           OLLAMA_NO_CLOUD: "1"
           OLLAMA_GO_TEMPLATE: "1"
-          OLLAMA_CONTEXT_LENGTH: "36864"
+          OLLAMA_CONTEXT_LENGTH: "8192"
+          OLLAMA_KEEP_ALIVE: 30m
           OLLAMA_NUM_PARALLEL: "1"
         run: |
           archive="$RUNNER_TEMP/ollama.tar.zst"
@@ -90,7 +91,10 @@ jobs:
 
           for (( attempt = 0; attempt < 45; attempt++ )); do
             if curl --fail --silent --max-time 2 "http://$OLLAMA_HOST/api/status" > /dev/null; then
-              timeout 8m "$ollama" pull qwen3:4b-instruct-2507-q4_K_M
+              model=qwen3:4b-instruct-2507-q4_K_M
+              timeout 8m "$ollama" pull "$model"
+              curl --fail --silent --show-error --max-time 120 \
+                --json "$(printf '{"model":"%s"}' "$model")" "http://$OLLAMA_HOST/api/generate" > /dev/null
               exit 0
             fi
             kill -0 "$pid" || break
