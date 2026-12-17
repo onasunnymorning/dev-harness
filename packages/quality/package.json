@@ -1,0 +1,17 @@
+{
+  "name": "@dh/quality",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./dist/contracts.js",
+    "./activities": "./dist/activities.js",
+    "./fixture": "./dist/fixture.js",
+    "./gate": "./dist/gate.js"
+  },
+  "dependencies": {
+    "@dh/agents": "workspace:*",
+    "@dh/planning": "workspace:*",
+    "@dh/storage": "workspace:*",
+    "zod": "4.6.7"
+  }
+}

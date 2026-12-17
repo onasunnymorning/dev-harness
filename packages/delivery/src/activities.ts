@@ -1,0 +1,267 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { Planning } from "@dh/planning";
+import { runGate } from "@dh/quality/gate";
+import type { Observation } from "@dh/quality/gate";
+import { LocalStore } from "@dh/storage";
+import { z } from "zod";
+import { artifactSchema, assertDeliveryApproval, branchFor, deliveryRequestSchema, oid, orderItems } from "./contracts.js";
+import type {
+  ArtifactRef, Binding, Component, Delivery, DeliveryRequest, DeliveryStatus, MergeApproval, Pull,
+} from "./contracts.js";
+import { DisposableGit, IntegrationConflict } from "./git.js";
+import { GitHubFixturePullRequests, SimulatedMerge } from "./github.js";
+import { OperationBlocked } from "./journal.js";
+
+const reviewedCheckpoint = z.strictObject({
+  binding: z.strictObject({
+    featureId: z.string(), revision: z.int(), planHash: z.string(), policyHash: z.string(),
+    baseSha: oid, itemId: z.string(), sha: oid,
+  }),
+  criteria: z.array(z.strictObject({
+    criterionId: z.string(), checks: z.array(artifactSchema).min(1), review: artifactSchema,
+  })),
+  advisories: z.array(z.unknown()),
+});
+
+type CheckEvidence = ArtifactRef & { id: string; status: Observation["status"] };
+type Report = {
+  binding: Binding; baseSha: string; integrationSha: string;
+  checkpoints: DeliveryRequest["checkpoints"]; components: Component[];
+  pull: Pull; checks: CheckEvidence[]; criteria: { id: string; checks: string[] }[];
+};
+type Stopped = Extract<DeliveryStatus, { phase: "BLOCKED" }>;
+type Finished = Extract<DeliveryStatus, { phase: "COMPLETED" }>;
+
+function same(a: unknown, b: unknown): boolean { return JSON.stringify(a) === JSON.stringify(b); }
+function bindingOf({ featureId, revision, planHash, policyHash }: Binding): Binding {
+  return { featureId, revision, planHash, policyHash };
+}
+
+function prefix(binding: Binding) { return `e06-v${binding.revision}`; }
+
+export function deliveryActivities(home: string, git: DisposableGit, apiUrl: string, holdAfterBranch = false) {
+  const prs = new GitHubFixturePullRequests(home, apiUrl);
+  const merges = new SimulatedMerge(home, apiUrl);
+
+  function withStore<T>(use: (store: LocalStore) => T): T {
+    const store = new LocalStore(home);
+    try { return use(store); } finally { store.close(); }
+  }
+  function save(binding: Binding, name: string, data: unknown): ArtifactRef {
+    return withStore((store) => {
+      const saved = store.putArtifact(binding.featureId, `${prefix(binding)}-${name}.json`,
+        Buffer.from(JSON.stringify(data) + "\n"));
+      return { artifact: saved.name, sha256: saved.sha256 };
+    });
+  }
+  function read<T>(binding: Binding, reference: ArtifactRef): T {
+    return withStore((store) => {
+      const record = store.getArtifact(binding.featureId, reference.artifact);
+      if (!record || record.artifact.sha256 !== reference.sha256) throw new OperationBlocked("Delivery evidence is missing or stale");
+      return JSON.parse(record.content.toString()) as T;
+    });
+  }
+  function approved(binding: Binding) {
+    try {
+      return withStore((store) => {
+        const planning = new Planning(store, home, { async propose() { throw new Error("Delivery cannot generate plans"); } });
+        return planning.approvedForExecution(binding.featureId, binding);
+      });
+    } catch (error) {
+      throw new OperationBlocked(error instanceof Error ? error.message : "Current plan approval is invalid");
+    }
+  }
+  function validateCheckpoint(
+    binding: Binding, reference: DeliveryRequest["checkpoints"][number], criteria: string[],
+  ): string {
+    const record = reviewedCheckpoint.parse(read(binding, reference));
+    const { sha } = record.binding;
+    if (!same(bindingOf(record.binding), binding) || record.binding.itemId !== reference.itemId || record.binding.baseSha !== git.baseSha
+      || !same(record.criteria.map(({ criterionId }) => criterionId).sort(), [...criteria].sort())) {
+      throw new OperationBlocked("Work item checkpoint does not match the approved delivery");
+    }
+    for (const criterion of record.criteria) {
+      const review = read<{ binding: unknown; review?: { reviewedSha: string }; unresolved?: unknown[] }>(binding, criterion.review);
+      if (!same(review.binding, record.binding) || review.review?.reviewedSha !== sha || review.unresolved?.length !== 0) {
+        throw new OperationBlocked("Work item lacks clear review evidence on its checkpoint");
+      }
+      for (const pointer of criterion.checks) {
+        const check = read<{ binding: unknown; observation?: { status: string } }>(binding, pointer);
+        if (!same(check.binding, record.binding) || check.observation?.status !== "passed") {
+          throw new OperationBlocked("Work item lacks passing check evidence on its checkpoint");
+        }
+      }
+    }
+    return sha;
+  }
+  async function publish(branch: string, sha: string, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    if (git.publish(branch, sha) && holdAfterBranch) {
+      console.log(`delivery branch published branch=${branch} sha=${sha}`);
+      await delay(60_000, undefined, { signal });
+    }
+  }
+  function blocked(binding: Binding, stage: "delivery" | "merge", reason: string, retained: unknown): Stopped {
+    return { phase: "BLOCKED", reason, report: save(binding, `blocked-${stage}`, { binding, stage, reason, retained }) };
+  }
+
+  return {
+    async deliver(input: DeliveryRequest, signal: AbortSignal): Promise<Delivery | Stopped> {
+      const request = deliveryRequestSchema.parse(input);
+      const binding = bindingOf(request);
+      const components: Component[] = [];
+      let integrationSha = git.baseSha;
+      const checks: CheckEvidence[] = [];
+      try {
+        const { plan, policy } = approved(binding);
+        if (plan.repository.id !== git.id || plan.repository.baseBranch !== "main" || plan.repository.baseSha !== git.baseSha
+          || git.branch("main") !== git.baseSha) throw new OperationBlocked("Delivery requires the approved disposable fixture and base");
+        const definitions = policy.requiredChecks.map(({ id, execution }) => {
+          if (!execution) throw new OperationBlocked(`Required check ${id} has no approved executable definition`);
+          return { id, ...execution };
+        });
+        if (!definitions.length || plan.acceptanceCriteria.some(({ id }) => !definitions.some((check) => check.criteria.includes(id)))) {
+          throw new OperationBlocked("Integration requires approved executable coverage for every criterion");
+        }
+        const ordered = orderItems(plan);
+        const byId = new Map(request.checkpoints.map((checkpoint) => [checkpoint.itemId, checkpoint]));
+        if (byId.size !== ordered.length || byId.size !== request.checkpoints.length) {
+          throw new OperationBlocked("Exactly one reviewed checkpoint is required for each work item");
+        }
+        const heads = new Map<string, string>();
+        for (const item of ordered) {
+          const checkpoint = byId.get(item.id);
+          if (!checkpoint) throw new OperationBlocked("Missing work item checkpoint");
+          const sha = validateCheckpoint(binding, checkpoint, item.criteria);
+          const parents = git.parents(sha);
+          const parent = parents[0];
+          const prereqs = item.dependsOn.map((id) => heads.get(id)!);
+          const expected = plan.delivery.strategy === "stacked" ? prereqs[0] ?? git.baseSha : git.baseSha;
+          if (parents.length !== 1 || !parent ||
+            (plan.delivery.strategy === "single"
+              ? ((parent !== git.baseSha && !Array.from(heads.values()).includes(parent))
+                || prereqs.some((dependency) => !git.contains(parent, dependency)))
+              : parent !== expected)) {
+            throw new OperationBlocked("Work item checkpoint ancestry does not match the approved PR topology");
+          }
+          heads.set(item.id, sha);
+        }
+
+        const component = async (item: typeof ordered[number]): Promise<Component> => {
+          const sha = heads.get(item.id)!;
+          const parent = item.dependsOn[0];
+          const head = branchFor(binding, item.id);
+          const base = parent ? branchFor(binding, parent) : "main";
+          const baseSha = parent ? heads.get(parent)! : git.baseSha;
+          approved(binding);
+          await publish(head, sha, signal);
+          return {
+            itemId: item.id, sha, lineage: "checkpointed",
+            pull: await prs.ensure(binding, item.id, {
+              head, base, headSha: sha, baseSha, title: `${binding.featureId} ${item.id}`,
+            }, signal, () => checkPublication(binding, head, sha, base, baseSha)),
+          };
+        };
+        if (plan.delivery.strategy === "parallel") {
+          // Drain every independent delivery before returning, including on partial failure.
+          const results = await Promise.allSettled(ordered.map(component));
+          for (const value of results) if (value.status === "fulfilled") components.push(value.value);
+          const failed = results.find((value) => value.status === "rejected");
+          if (failed?.status === "rejected") throw failed.reason;
+        } else if (plan.delivery.strategy === "stacked") {
+          for (const item of ordered) components.push(await component(item));
+        } else {
+          for (const item of ordered) components.push({ itemId: item.id, sha: heads.get(item.id)!, lineage: "checkpointed" });
+        }
+
+        for (const item of ordered) {
+          signal.throwIfAborted();
+          integrationSha = git.integrate(integrationSha, heads.get(item.id)!, `${binding.featureId}/v${binding.revision}/integration/${item.id}`);
+        }
+        const final = branchFor(binding, "integration");
+        const files = git.snapshot(integrationSha);
+        for (const check of definitions) {
+          const name = `integration-${check.id}`;
+          const expected = { binding, baseSha: git.baseSha, integrationSha, checkId: check.id };
+          const stored = withStore((store) => store.getArtifact(binding.featureId, `${prefix(binding)}-${name}.json`));
+          if (stored) {
+            const saved = JSON.parse(stored.content.toString()) as { expected: unknown; observation: Observation };
+            if (!same(saved.expected, expected)) throw new OperationBlocked("Integration check belongs to a different revision");
+            checks.push({ artifact: stored.artifact.name, sha256: stored.artifact.sha256, id: check.id, status: saved.observation.status });
+          } else {
+            const observation = await runGate(home, `${binding.featureId}/v${binding.revision}/${name}`, check, files, signal);
+            checks.push({ ...save(binding, name, { expected, observation }), id: check.id, status: observation.status });
+          }
+        }
+        if (checks.some((check) => check.status !== "passed")) throw new OperationBlocked("A required integration check did not pass");
+        approved(binding);
+        await publish(final, integrationSha, signal);
+        const pull = await prs.ensure(binding, "integration", {
+          head: final, base: "main", headSha: integrationSha, baseSha: git.baseSha, title: `${binding.featureId} integration`,
+        }, signal, () => checkPublication(binding, final, integrationSha, "main", git.baseSha));
+        const incorporated = components.map((entry) => ({ ...entry, lineage: "incorporated" as const }));
+        const details: Report = {
+          binding, baseSha: git.baseSha, integrationSha, checkpoints: request.checkpoints, components: incorporated, pull, checks,
+          criteria: plan.acceptanceCriteria.map(({ id }) => ({
+            id, checks: definitions.filter((check) => check.criteria.includes(id)).map((check) => check.id),
+          })),
+        };
+        const report = save(binding, "integration", details);
+        return { integrationSha, baseSha: git.baseSha, evidenceHash: report.sha256, report, pull, components: incorporated };
+      } catch (error) {
+        signal.throwIfAborted();
+        if (error instanceof IntegrationConflict) {
+          return blocked(binding, "delivery", error.message, {
+            checkpoints: request.checkpoints, components, conflict: { left: error.left, right: error.right, details: error.details },
+          });
+        }
+        return blocked(binding, "delivery", error instanceof Error ? error.message : "Delivery failed",
+          { checkpoints: request.checkpoints, components, integrationSha, checks });
+      }
+    },
+
+    async finish(request: DeliveryRequest, delivery: Delivery, approval: MergeApproval, signal: AbortSignal): Promise<Finished | Stopped> {
+      const binding = bindingOf(request);
+      try {
+        assertDeliveryApproval(binding, delivery, approval);
+        if (delivery.report.sha256 !== delivery.evidenceHash) throw new OperationBlocked("Exact integration approval is required");
+        const report = read<Report>(binding, delivery.report);
+        if (!same(report.binding, binding) || !same(report.pull, delivery.pull)
+          || report.baseSha !== delivery.baseSha || report.integrationSha !== delivery.integrationSha
+          || !same(report.checkpoints, request.checkpoints) || !same(report.components, delivery.components)) {
+          throw new OperationBlocked("Integration report does not match the approved delivery");
+        }
+        const ids = report.checks.map(({ id }) => id);
+        for (const check of report.checks) {
+          const record = read<{ expected: unknown; observation: Observation }>(binding, check);
+          if (!same(record.expected, { binding, baseSha: report.baseSha, integrationSha: report.integrationSha, checkId: check.id })
+            || check.status !== "passed" || record.observation.status !== "passed") {
+            throw new OperationBlocked("Integration checks do not match the approved head and base");
+          }
+        }
+        const receipt = await merges.apply(binding, delivery, ids, () => { approved(binding); }, signal);
+        const current = git.branch("main");
+        if (!current || !git.contains(current, receipt.mergedSha)) {
+          throw new OperationBlocked("Protected fixture base does not contain the recorded merge");
+        }
+        const archived = save(binding, "completion", {
+          binding, approval, receipt, integrationReport: delivery.report,
+          components: delivery.components.map(({ itemId, sha, pull }) => ({
+            itemId, sha, ...(pull && { pull: pull.number }), lineage: "incorporated",
+          })),
+        });
+        return { phase: "COMPLETED", delivery, mergedSha: receipt.mergedSha, report: archived };
+      } catch (error) {
+        signal.throwIfAborted();
+        return blocked(binding, "merge", error instanceof Error ? error.message : "Simulated merge stopped", { delivery, approval });
+      }
+    },
+  };
+
+  function checkPublication(binding: Binding, head: string, headSha: string, base: string, baseSha: string): void {
+    approved(binding);
+    if (git.branch(head) !== headSha || git.branch(base) !== baseSha) {
+      throw new OperationBlocked("PR refs changed before submission");
+    }
+  }
+}

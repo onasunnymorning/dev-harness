@@ -1,0 +1,12 @@
+{
+  "name": "@dh/reporting",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./dist/contracts.js", "./local": "./dist/local.js" },
+  "dependencies": {
+    "@dh/delivery": "workspace:*",
+    "@dh/quality": "workspace:*",
+    "@dh/storage": "workspace:*",
+    "zod": "4.6.7"
+  }
+}

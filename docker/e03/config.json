@@ -1,0 +1,18 @@
+{
+  "model": "fixture/coder",
+  "update": "disable",
+  "providers": {
+    "fixture": {
+      "name": "Offline fixture",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:12841/v1" },
+      "models": { "coder": { "name": "Fixture coder" } }
+    }
+  },
+  "permissions": [
+    { "action": "*", "resource": "*", "effect": "deny" },
+    { "action": "read", "resource": "src/**", "effect": "allow" },
+    { "action": "glob", "resource": "*", "effect": "allow" },
+    { "action": "edit", "resource": "src/**", "effect": "allow" }
+  ]
+}

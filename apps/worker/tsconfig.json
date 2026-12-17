@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": { "composite": true, "rootDir": "src", "outDir": "dist", "skipLibCheck": true },
+  "include": ["src"],
+  "references": [
+    { "path": "../../packages/orchestration" },
+    { "path": "../../packages/agents" },
+    { "path": "../../packages/planning" },
+    { "path": "../../packages/providers" },
+    { "path": "../../packages/reporting" },
+    { "path": "../../packages/storage" },
+    { "path": "../../packages/quality" },
+    { "path": "../../packages/delivery" }
+  ]
+}

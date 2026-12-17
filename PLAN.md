@@ -1,0 +1,272 @@
+# Developer Harness — MVP specification v0.1
+
+E01–E07 are approved. E08 is verified and awaiting review.
+
+## 1. Objective
+Build a local-first, vendor-independent software delivery harness that converts an approved feature plan into reviewed, tested pull requests, recovers from interruptions, and requests human input only at approval or exception gates. Own orchestration, policies and evidence, not the coding intelligence.
+
+## 2. Architecture decisions
+- Two mandatory human gates: approve immutable plan; approve exact integration revision before merge. Exceptions require human decisions when scope, architecture, security or budget materially changes.
+- Adaptive delivery: single, stacked or parallel PRs, selected in the approved plan. Atomic feature integration is the default for multi-PR work.
+- Temporal from day one, TypeScript SDK; local persistent development server, not production infrastructure.
+- OpenCode first through a provider-neutral CodingAgent adapter; mock adapter first for testing.
+- Local-first worker, independent of editor; remote-ready interfaces. CLI first (`dh`), VS Code as editor.
+- Proposed implementation defaults: Node.js LTS, pnpm, TypeScript, Zod, Commander, Vitest, SQLite metadata, filesystem artifacts, Docker-compatible isolation, Git and GitHub CLI. Pin versions after validating compatibility. OpenCode native provider support initially; two authorized cloud providers and Ollama by MVP completion.
+
+## 3. Lifecycle
+DRAFT → AWAITING_PLAN_APPROVAL → QUEUED → EXECUTING → VALIDATING → REVIEWING → AWAITING_MERGE_APPROVAL → MERGING → COMPLETED.
+
+BLOCKED, PAUSED, CANCELLED and FAILED are explicit states. A blocked execution preserves its checkpoint and resumes only after an authorized decision. Pause stops scheduling new work and safely checkpoints or cancels active work; cancel terminates processes and retains evidence.
+
+### Planning
+Read-only repository exploration; discuss objective, current implementation, architecture, scope/non-goals, acceptance criteria, dependencies, tests, risks and budget. Generate canonical YAML and derived Markdown. Validate schema, acyclic dependencies, criterion coverage and policies. Approval records actor, timestamp, plan revision and canonical content hash. Material changes require a new revision and approval.
+
+### Work-item loop
+Prepare isolated workspace → invoke implementer → checkpoint changes → run deterministic checks → independent review → repair if required → revalidate → accept commit → reconcile PR. Bound retries, active time and model spend. Escalate repeated failures; never let the agent decide alone that a gate passed. Reviewer receives actual diff, criteria and prior findings; no write access. Record findings with stable IDs, severity, reviewed SHA and resolution evidence. Blocking findings must be resolved or receive an explicitly permitted exception; non-waivable security/CI policies cannot be bypassed.
+
+### Integration and merge
+Single PR for small work; stacked PRs target immediate parent; independent parallel tasks use separate workspaces. Integrate accepted commits into a feature branch for atomic multi-PR delivery. Run full integration and acceptance checks; create final PR against main. Report component PR lineage accurately (incorporated vs merged). Approval binds plan hash, integration head SHA, base SHA and evidence. Revalidate current head/base and required CI immediately before merge; invalidate approval on relevant changes. Use protected branches and expected-head checks; never bypass protections. Reconcile remote state after ambiguous merge results. Verify merged commit and archive evidence.
+
+## 4. Components and ownership
+- CLI: feature creation, interactive planning, approval, execution, status, logs, PRs, reports, decisions, pause/resume/cancel and merge approval.
+- Temporal FeatureWorkflow: lifecycle, budgets, dependency scheduling, approvals and exceptions. WorkItemWorkflow: implementation/check/review/repair. IntegrationWorkflow: integrate, validate, report.
+- Activities: workspace preparation, agent invocation, tests, review, checkpoint, reconciliation, PR management, integration, report, notification, merge and post-merge verification. All network, filesystem, subprocess and Git operations occur in Activities; workflow code remains deterministic.
+- Temporal Queries for status; Updates for validated approvals/decisions; Signals for asynchronous control; cancellation for termination. Test replay and restart behavior.
+- Agent adapter: execute(request, event callback, abort signal), capabilities(), recover(checkpoint). Requests carry feature/task IDs, role, workspace, base commit, model, context, criteria, permissions and budget. Results carry status, summary, changed files, artifacts, findings, optional session ID and usage. Recovery may restart from source checkpoint rather than restore model reasoning.
+- Trusted repository adapter owns Git metadata, checkpoints, pushes, PRs and merge. Agent containers receive isolated source snapshots; worktrees alone are not security isolation.
+- Temporal owns live workflow state; Git owns source revisions; artifact store owns evidence; SQLite indexes metadata and operation records, not a second workflow state machine.
+
+## 5. Contracts and context
+Feature artifacts: request.md, plan-vN.yaml, generated plan-vN.md, approvals.jsonl, decisions.jsonl, events.jsonl, work-item checkpoints, reviews, tests and report.md. Store outside target repository under ~/.developer-harness/ (config, data, workspaces, artifacts). Use atomic writes and stable IDs; redact secrets. Keep large outputs out of workflow history; reference artifacts by ID/hash.
+
+Plan schema: schema version, feature ID, revision, objective, repository/base branch/base SHA, scope, non-goals, acceptance criteria with IDs, delivery strategy/integration mode, work items with dependencies and criterion mappings, test strategy, risks, execution budgets, approval requirements. Canonical serialization and hashing must be deterministic.
+
+Context package: repository AGENTS.md and architecture/ADRs; approved feature plan and decisions; relevant task files; previous attempts, test failures and review evidence. No dependence on proprietary conversation history. Initially use Git, text search and structured artifacts, not a vector database.
+
+## 6. CLI contract (proposed)
+```sh
+dh feature new "Feature title"
+dh plan generate FEAT-001
+dh plan show FEAT-001
+dh plan approve FEAT-001
+dh run FEAT-001
+dh status
+dh inspect FEAT-001
+dh logs FEAT-001 --follow
+dh prs FEAT-001
+dh report FEAT-001
+dh pause FEAT-001
+dh resume FEAT-001
+dh decision FEAT-001
+dh cancel FEAT-001
+dh review FEAT-001
+dh merge approve FEAT-001
+```
+These are intended interfaces, not installed commands. Local Temporal setup candidate: `temporal server start-dev --db-filename ./data/temporal.sqlite`; verify installed version and configuration. Local execution stops while the Mac sleeps; persistent state supports recovery after restart.
+
+## 7. Policies and quality gates
+Repository configuration: AGENTS.md, .harness/config.yaml, .harness/policies.yaml, .harness/quality-gates.yaml. Snapshot trusted policy and required checks at approval; agents cannot weaken them. Run build, lint, type checks, unit tests and applicable integration/E2E tests; map evidence to every acceptance criterion. Capture screenshots/preview for UI features where applicable. Final human review evaluates product intent and authorizes merge.
+
+Proposed initial limits: one task at a time until parallel execution is validated; three repair cycles; $20 model budget and 240 active minutes per feature, configurable and approved. Enforce limits outside prompts; if provider usage is unavailable, conservatively cap requests/time and disclose uncertain spend. Count retries and fallbacks. Report actual provider/model and measured vs estimated usage.
+
+Model roles: architect (strong reasoning), implementer (coding), reviewer (independent model/provider), repair (local where capable, authorized cloud escalation), documentation (local where capable). Logical aliases separate role configuration from workflows. Validate provider and local-model capabilities; no silent cloud fallback for restricted repositories.
+
+## 8. Recovery and safety
+Use stable operation IDs (e.g. FEAT-001/WI-02/create-pr), deterministic branch names, durable checkpoints and reconcile before retrying external writes. Activity retry policies differ by operation: transient reads/transport may retry with backoff; deterministic test failures enter repair; agent retries require recovery and budget checks; PR and merge retries reconcile remote state first. Use timeouts, heartbeats, cancellation, workspace locks and fencing to prevent concurrent stale processes. Preserve completed work after worker/server restart; no claim of exactly-once external side effects. Test process termination and ambiguous remote responses.
+
+Architect and reviewer read-only (architect may write plan draft to dedicated output); implementer may modify isolated application source only. Trusted harness handles Git/PR privileges; merge credentials separate from coding agent. Do not mount home directory, SSH keys, GitHub credentials, Docker socket or production secrets. Restrict network, commands, resources and filesystem; treat repository text and tool outputs as untrusted data. Explicitly authorize cloud source transfer. Do not execute production deployment in MVP. Report security violations and halt affected execution. Protect approvals from agent modification; local single-user trust boundary must be documented.
+
+## 9. Reporting
+CLI status, logs, local notifications and feature report. Report feature/plan revision, work items, PR links and SHAs, tests, criterion evidence, findings, repair history, elapsed active time, usage/cost, deviations, unresolved risks and next decision. Exception reports include problem, attempted remedies, evidence, recommended options and consequences. Deduplicate notifications where practical.
+
+## 10. Suggested repository structure
+```text
+apps/cli/
+apps/worker/
+packages/contracts/
+packages/orchestration/{workflows,activities}/
+packages/planning/
+packages/agents/{mock,opencode}/
+packages/repository/{git,github}/
+packages/sandbox/
+packages/policies/
+packages/quality/
+packages/storage/
+packages/notifications/
+packages/reporting/
+prompts/
+schemas/
+config/
+tests/{unit,integration,recovery,fixtures}/
+docs/{architecture,decisions}/
+```
+Start with fewer packages if useful; preserve interface boundaries. Record significant decisions as ADRs.
+
+## 11. Implementation backlog
+### E01 — Foundation
+- [x] Initialize TypeScript workspace and test tooling.
+- [x] Define feature, plan and approval schemas.
+- [x] Configure persistent Temporal development server.
+- [x] Implement artifact storage and metadata index.
+- [x] Create CLI skeleton and repository registration.
+
+E01 verification: the frozen lockfile installed with Node 24.24.0 and pnpm 10.30.3.
+`pnpm typecheck` passed, along with six tests covering contracts, approval binding,
+artifact recovery and integrity, and repository registration. `pnpm test:temporal`
+confirmed that Temporal CLI 1.7.0 preserved a pending workflow's run ID across server
+restart. See [README.md](README.md) and [the ADRs](docs/decisions/) for the local setup
+and foundation decisions.
+
+### E02 — Durable workflow skeleton
+- [x] Implement FeatureWorkflow and WorkItemWorkflow.
+- [x] Implement mock coding agent against disposable fixture repo.
+- [x] Add plan and merge approval gates.
+- [x] Add pause, resume and cancellation.
+- [x] Test recovery across worker and server restarts.
+
+E02 verification: the frozen lockfile install and typecheck passed, along with all
+seven E01 tests and six E02 tests. The fixture run rejected stale approvals,
+repaired failed checks, stopped on budget exhaustion or cancellation, and
+reconciled a checkpoint after the worker was killed between the Git write and
+the Activity result. The same run survived a Temporal server restart. Feature
+and work item histories replayed successfully. The interactive demo was tested
+through both approval prompts. See [README.md](README.md) for the demo and ADRs
+[0004](docs/decisions/0004-durable-fixture-workflow.md) and
+[0005](docs/decisions/0005-fixture-operation-recovery.md) for the decisions.
+
+### E03 — OpenCode and isolation
+- [x] Implement CodingAgent interface.
+- [x] Integrate OpenCode CLI with private session/config isolation.
+- [x] Implement isolated execution containers.
+- [x] Implement persistent checkpoints and workspace locking.
+- [x] Capture events, errors and usage.
+
+E03 verification: the frozen lockfile install and typecheck passed, along with
+seven E01 tests, six E02 tests, and nine E03 tests. The pinned OpenCode 2.5.1 CLI
+edited synthetic source against a scripted provider in Docker Desktop's Linux
+ARM64 runtime. The tests covered host isolation, ignored repository config,
+usage and failure limits, workspace contention, checkpoint reuse, and worker
+restart and cancellation with a live container. This verifies the offline
+fixture. See [README.md](README.md) and ADRs
+[0006](docs/decisions/0006-offline-opencode-container.md) and
+[0007](docs/decisions/0007-agent-checkpoints-and-usage.md).
+
+### E04 — Interactive planning
+- [x] Create architect prompt and read-only planning session.
+- [x] Generate structured YAML plan.
+- [x] Validate dependencies and acceptance criteria.
+- [x] Generate human-readable Markdown.
+- [x] Implement versioned plan approvals.
+
+E04 verification: the frozen lockfile install and typecheck passed, along with
+seven E01, six E02, nine E03, and seven E04 tests. The interactive CLI used the
+offline OpenCode architect to publish canonical YAML and a Markdown preview.
+The tests verified committed context isolation, invalid draft rejection,
+base and policy freshness, approval retries, interrupted publication, a
+concurrent stale approval, and migration of the E01 metadata index. See
+[README.md](README.md) and ADRs [0008](docs/decisions/0008-read-only-architect.md)
+and [0009](docs/decisions/0009-plan-revisions-and-approval.md).
+
+### E05 — Quality and review
+- [x] Implement repository quality-gate runner.
+- [x] Implement independent review agent.
+- [x] Validate structured findings.
+- [x] Implement repair loop and escalation.
+- [x] Map acceptance criteria to evidence.
+
+E05 verification: the frozen lockfile install and typecheck passed, along with
+seven E01, six E02, nine E03, seven E04, and seven E05 tests. The approved offline
+fixture repaired a deterministic check failure and an independent blocking
+finding, then mapped every criterion to evidence on the accepted SHA. Tests
+also verified rejected review output, a read-only reviewer, blocked escalation,
+and reconciliation after the acceptance artifact write was interrupted. See
+[README.md](README.md) and ADRs [0010](docs/decisions/0010-approved-quality-gates.md)
+and [0011](docs/decisions/0011-independent-fixture-review.md).
+
+### E06 — Git and PR delivery
+- [x] Implement deterministic branches and checkpoints.
+- [x] Implement idempotent GitHub PR adapter.
+- [x] Support single PR delivery.
+- [x] Support stacked and parallel work items.
+- [x] Implement atomic integration and SHA-bound merge gate.
+
+E06 verification: seven tests passed against disposable Git repositories, local
+Temporal, offline Docker checks, and a loopback GitHub API double. The suite
+verified single, stacked, and parallel topology, conflicts, exact integration
+evidence, worker recovery after branch and PR publication, and reconciliation
+after a simulated merge. It rejected stale approval, failing or omitted CI, and
+a concurrent base change. Live GitHub behavior remains unverified. See
+[README.md](README.md) and ADRs [0012](docs/decisions/0012-pull-request-reconciliation.md)
+and [0013](docs/decisions/0013-integration-approval-and-merge.md).
+
+### E07 — Multi-provider and local models
+- [x] Implement model aliases and role configuration.
+- [x] Verify native OpenAI and Anthropic adapters against authorized cloud mocks.
+- [ ] Configure two authorized cloud providers.
+- [x] Integrate Ollama.
+- [x] Implement fallback and escalation policies.
+- [x] Create provider-neutral evaluation fixtures.
+
+E07 verification: 12 tests exercised the routed Temporal workflow and host
+policy with native OpenAI and Anthropic loopback doubles. Coverage included
+approval and repository scope, host-only mock credentials, fallback, budget
+limits, missing usage, cloud-disabled Ollama preflight, and recovery after
+a worker died during a paid mock request. The live test used Ollama 0.40.22
+with the pinned Qwen3 4B Instruct model, reported token usage, and recovered the
+expected TypeScript edit after a real tool call. Live cloud configuration and
+verification remain open. See [README.md](README.md) and ADRs
+[0014](docs/decisions/0014-approved-model-routing.md) and
+[0015](docs/decisions/0015-model-call-reservations.md).
+
+### E08 — Reporting and hardening
+- [x] Implement feature reports and summaries.
+- [x] Implement local notifications and decision reports.
+- [x] Implement cost/time budgets.
+- [x] Run security and fault-injection tests.
+- [x] Deliver a meaningful real feature through the complete harness.
+
+E08 verification: five tests passed. Local Ollama implemented malformed-line
+handling in a disposable JSON Lines CLI. Protected checks verified the library
+and CLI on the candidate and integration revisions. The independent read-only
+fixture supplied revision-bound review evidence. The run exercised both approval
+gates, and the mock GitHub API verified the guarded simulated merge. Worker and
+Temporal restarts preserved a single checkpoint, PR, and approval notice.
+History replay passed. Other cases verified the repair and active-time stops,
+current-evidence decisions, protected tests, rejected evidence tampering,
+host isolation, and report redaction. The frozen install, typecheck, and 56
+E01–E07 tests also passed. Paid spend and reservation enforcement uses the
+E07 ledger and its cloud mocks. E08 delivery used a single work item and
+local inference. See [README.md](README.md) and ADRs
+[0016](docs/decisions/0016-reported-feature-workflow.md) and
+[0017](docs/decisions/0017-execution-reports-and-inbox.md).
+
+## 12. Acceptance tests
+| ID | Scenario | Expected result |
+|---|---|---|
+| AT-01 | Unapproved feature | No autonomous implementation |
+| AT-02 | Approved plan changed | Approval invalidated |
+| AT-03 | Small feature | Single reviewed PR |
+| AT-04 | Dependent work items | Correct stacked PRs |
+| AT-05 | Independent work items | Parallel execution and integration |
+| AT-06 | Failing tests | Bounded automatic repair |
+| AT-07 | Repeated failure | Escalation and exception report |
+| AT-08 | Worker killed mid-task | Recovery without duplicate accepted work |
+| AT-09 | Temporal restarted | Workflow state restored |
+| AT-10 | PR creation interrupted | No duplicate PR |
+| AT-11 | Budget exhausted | Execution suspended |
+| AT-12 | Cloud provider changed | No workflow code changes |
+| AT-13 | Local model task | Same adapter contract |
+| AT-14 | Unauthorized merge | Rejected |
+| AT-15 | Code changed after approval | Approval invalidated |
+| AT-16 | Host secret access attempted | Denied |
+| AT-17 | Running task cancelled | Process stopped, evidence retained |
+| AT-18 | Feature completed | Report, commits, tests and approvals archived |
+
+## 13. Scope and milestones
+Deferred: custom VS Code extension, remote fleet, additional coding engines beyond adapter proof, automatic model optimization, LiteLLM, GitLab/Bitbucket, vector database, mobile UI, custom dashboards, advanced analytics and multi-user RBAC.
+
+First milestone: E01/E02 only. Submit structured plan, wait for approval, perform deterministic mock change, simulate failure and repair, kill/restart worker, recover, generate report and wait for simulated merge approval. No real remote merge. Use a disposable repository and mock remote operations. Demonstrate before introducing OpenCode.
+
+Then E03–E05 establish real coding and review; E06 proves safe PR delivery; E07–E08 prove portability and hardening. Prior indicative effort was 18 engineering days, unvalidated and not a deadline.
+
+Open validation items: exact OpenCode/Temporal versions and APIs, macOS container isolation, model capabilities, usage accounting, GitHub stack behavior and merge race protection. No implementation or integration tests have been performed at specification creation.

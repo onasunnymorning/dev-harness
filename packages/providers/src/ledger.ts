@@ -1,0 +1,134 @@
+import { DatabaseSync } from "node:sqlite";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+
+export type Limits = { requests: number; millis: number; micros: number };
+export type Tokens = { input: number; output: number };
+export type Resolution = { kind: "rejected" } | { kind: "completed"; tokens?: Tokens; micros: number };
+
+export class ModelBudgetError extends Error {}
+
+export function lockOperation(home: string, id: string): DatabaseSync {
+  const folder = join(home, "workspaces");
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const lock = new DatabaseSync(join(folder, `model-${id}.sqlite`), { timeout: 0 });
+  try {
+    lock.exec("BEGIN EXCLUSIVE");
+    return lock;
+  } catch (error) {
+    lock.close();
+    if ((error as { errcode?: number }).errcode === 5) throw new Error("Model operation already has a live owner");
+    throw error;
+  }
+}
+
+export class ModelLedger {
+  private readonly db: DatabaseSync;
+
+  constructor(home: string) {
+    const folder = join(home, "data");
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    this.db = new DatabaseSync(join(folder, "model-operations.sqlite"), { timeout: 5_000 });
+    this.db.exec(`
+      PRAGMA synchronous = FULL;
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE IF NOT EXISTS model_attempts (
+        id TEXT PRIMARY KEY, feature TEXT NOT NULL, millis INTEGER NOT NULL,
+        state TEXT NOT NULL DEFAULT 'reserved'
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS attempt_feature ON model_attempts(feature);
+      CREATE TABLE IF NOT EXISTS model_calls (
+        attempt TEXT NOT NULL REFERENCES model_attempts(id), ordinal INTEGER NOT NULL,
+        micros INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'reserved',
+        input_tokens INTEGER, output_tokens INTEGER, PRIMARY KEY (attempt, ordinal)
+      ) STRICT;
+    `);
+  }
+
+  close(): void { this.db.close(); }
+
+  private atomic<T>(body: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = body();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  begin(id: string, feature: string, millis: number, limits: Limits): "started" | "fallback" {
+    return this.atomic(() => {
+      const prior = this.db.prepare("SELECT state FROM model_attempts WHERE id = ?").get(id);
+      if (prior?.state === "fallback") return "fallback";
+      if (prior) throw new ModelBudgetError("Model attempt already recorded. Review its evidence before retrying.");
+      const spent = this.totals(feature).millis;
+      if (spent + millis > limits.millis) throw new ModelBudgetError("Feature model time budget exhausted");
+      this.db.prepare("INSERT INTO model_attempts (id, feature, millis) VALUES (?, ?, ?)").run(id, feature, millis);
+      return "started";
+    });
+  }
+
+  finish(id: string, millis: number, fallback: boolean): void {
+    this.db.prepare(`
+      UPDATE model_attempts SET millis = MIN(millis, ?), state = ?
+      WHERE id = ? AND state = 'reserved'
+    `).run(millis, fallback ? "fallback" : "finished", id);
+  }
+
+  reserve(id: string, ordinal: number, feature: string, micros: number, limits: Limits): void {
+    this.atomic(() => {
+      if (!this.db.prepare("SELECT 1 FROM model_attempts WHERE id = ? AND feature = ? AND state = 'reserved'").get(id, feature)) {
+        throw new ModelBudgetError("No active model attempt");
+      }
+      if (this.db.prepare("SELECT 1 FROM model_calls WHERE attempt = ? AND ordinal = ?").get(id, ordinal)) {
+        throw new ModelBudgetError("Model call already reserved");
+      }
+      const totals = this.totals(feature);
+      if (totals.requests >= limits.requests) throw new ModelBudgetError("Feature model request budget exhausted");
+      if (totals.unresolved && micros > 0) throw new ModelBudgetError("A paid model call requires reconciliation");
+      if (totals.micros + micros > limits.micros) throw new ModelBudgetError("Feature model spend budget exhausted");
+      this.db.prepare("INSERT INTO model_calls (attempt, ordinal, micros) VALUES (?, ?, ?)").run(id, ordinal, micros);
+    });
+  }
+
+  settle(id: string, ordinal: number, resolution: Resolution): void {
+    const tokens = resolution.kind === "completed" ? resolution.tokens : undefined;
+    const cost = resolution.kind === "completed" ? resolution.micros : 0;
+    const changed = this.db.prepare(`
+      UPDATE model_calls SET state = ?, micros = ?, input_tokens = ?, output_tokens = ?
+      WHERE attempt = ? AND ordinal = ? AND state = 'reserved' AND micros >= ?
+    `).run(resolution.kind, cost, tokens?.input ?? null, tokens?.output ?? null, id, ordinal, cost);
+    if (!changed.changes) throw new ModelBudgetError("Model response exceeds its reservation or is already settled");
+  }
+
+  totals(feature: string): Limits & { unresolved: number } {
+    const row = this.db.prepare(`
+      SELECT COUNT(*) AS requests, COALESCE(SUM(micros), 0) AS micros,
+        COALESCE(SUM(model_calls.state = 'reserved' AND micros > 0), 0) AS unresolved,
+        (SELECT COALESCE(SUM(millis), 0) FROM model_attempts WHERE feature = ?) AS millis
+      FROM model_calls JOIN model_attempts ON model_calls.attempt = model_attempts.id
+      WHERE feature = ?
+    `).get(feature, feature);
+    return row as unknown as Limits & { unresolved: number };
+  }
+
+  accounting(feature: string) {
+    return this.db.prepare(`
+      SELECT COUNT(*) AS requests,
+        (SELECT COALESCE(SUM(millis), 0) FROM model_attempts WHERE feature = ?) AS modelMillis,
+        COALESCE(SUM(CASE WHEN output_tokens IS NOT NULL THEN micros ELSE 0 END), 0) AS estimatedMicros,
+        COALESCE(SUM(CASE WHEN output_tokens IS NULL THEN micros ELSE 0 END), 0) AS reservedMicros,
+        COALESCE(SUM(input_tokens), 0) AS inputTokens, COALESCE(SUM(output_tokens), 0) AS outputTokens,
+        COALESCE(SUM(model_calls.state <> 'rejected' AND output_tokens IS NULL), 0) AS unknownUsage,
+        COALESCE(SUM(model_calls.state = 'reserved' AND micros > 0), 0) AS unresolved
+      FROM model_calls JOIN model_attempts ON model_calls.attempt = model_attempts.id
+      WHERE feature = ?
+    `).get(feature, feature) as {
+      requests: number; modelMillis: number; estimatedMicros: number; reservedMicros: number;
+      inputTokens: number; outputTokens: number; unknownUsage: number; unresolved: number;
+    };
+  }
+}

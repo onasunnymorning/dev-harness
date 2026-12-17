@@ -1,0 +1,193 @@
+import {
+  ActivityCancellationType, ApplicationFailure, CancellationScope, condition, defineQuery, defineSignal, defineUpdate,
+  isCancellation, proxyActivities, setHandler, workflowInfo,
+} from "@temporalio/workflow";
+import { assertDeliveryApproval, bindingSchema } from "@dh/delivery";
+import type { ArtifactRef, Binding, Delivery, MergeApproval } from "@dh/delivery";
+import type { Attempt } from "@dh/quality";
+import {
+  decisionUpdate, executionId, executionQuery, mergeUpdate, pauseSignal, publicText, resumeSignal, validateDecision,
+} from "@dh/reporting";
+import type { Choice, Decision, ExecutionStatus, Phase, Proposal, Snapshot } from "@dh/reporting";
+import type { ExecutionActivities } from "./e08-activities.js";
+
+const activities = proxyActivities<ExecutionActivities>({
+  startToCloseTimeout: "220 seconds",
+  scheduleToCloseTimeout: "460 seconds",
+  heartbeatTimeout: "3 seconds",
+  cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+  retry: { maximumAttempts: 3, maximumInterval: "3 seconds" },
+});
+const statusQuery = defineQuery<ExecutionStatus>(executionQuery);
+const decide = defineUpdate<Decision, [Decision]>(decisionUpdate);
+const approveMerge = defineUpdate<void, [MergeApproval]>(mergeUpdate);
+const pause = defineSignal(pauseSignal);
+const resume = defineSignal(resumeSignal);
+type Terminal = "COMPLETED" | "BLOCKED" | "CANCELLED";
+
+class ActiveTimeExhausted extends Error {}
+class StageFailed extends Error {}
+
+export async function ReportedFeatureWorkflow(input: Binding): Promise<ExecutionStatus> {
+  const binding = bindingSchema.parse(input);
+  if (workflowInfo().workflowId !== executionId(binding)) {
+    throw ApplicationFailure.nonRetryable("Execution ID does not match its approved revision");
+  }
+  let status: ExecutionStatus = { binding, phase: "EXECUTING" };
+  setHandler(statusQuery, () => status);
+  const { run, planApproval, modelLimitCents } = await activities.load(binding);
+  const attempts: Attempt[] = [];
+  const proposals: Proposal[] = [];
+  const decisions: Decision[] = [];
+  let activeMs = 0;
+  let generation = 0;
+  let paused = false;
+  let mergeApproval: MergeApproval | undefined;
+  let decision: Decision | undefined;
+  let acceptance: ArtifactRef | undefined;
+  let delivery: Delivery | undefined;
+  let deliveryOutcome: ArtifactRef | undefined;
+  let mergedSha: string | undefined;
+  let stage = "implementation";
+  setHandler(pause, () => { paused = true; });
+  setHandler(resume, () => { paused = false; });
+  setHandler(decide, (input) => {
+    const validated = validateDecision(status, input);
+    decision = validated;
+    decisions.push(validated);
+    return validated;
+  }, { validator(input) {
+    if (decision) throw new Error("A decision was already recorded for this escalation");
+    validateDecision(status, input);
+  } });
+  setHandler(approveMerge, (approval) => {
+    mergeApproval = assertDeliveryApproval(binding, delivery!, approval);
+  }, { validator(approval) {
+    if (status.phase !== "AWAITING_MERGE_APPROVAL" || !delivery || mergeApproval) {
+      throw new Error("No pending integration approval");
+    }
+    assertDeliveryApproval(binding, delivery, approval);
+  } });
+
+  async function record(phase: Phase, reason?: string, options?: Choice[]): Promise<void> {
+    const summary = reason && publicText(reason);
+    const snapshot: Snapshot = {
+      binding, phase, stage, at: new Date().toISOString(), activeMs, activeLimitMs: run.activeMs, modelLimitCents, repairLimit: run.maxRepairCycles,
+      baseSha: run.baseSha, itemId: run.itemId, criteria: run.criteria, attempts, proposals, decisions, planApproval,
+      ...(acceptance && { acceptance }), ...(delivery && { delivery }), ...(mergeApproval && { mergeApproval }),
+      ...(deliveryOutcome && { deliveryOutcome }), ...(mergedSha && { mergedSha }),
+      ...(summary && { reason: summary }), ...(options && { options }),
+    };
+    const report = await activities.report(++generation, snapshot);
+    status = { phase, binding, report, ...(summary && { reason: summary }), ...(options && { options }), ...(delivery && { delivery }) };
+  }
+
+  async function active<T>(phase: Phase, name: string, action: (remainingMs: number) => Promise<T>): Promise<T> {
+    stage = name;
+    if (paused) {
+      await record("PAUSED");
+      await condition(() => !paused);
+    }
+    const remaining = run.activeMs - activeMs;
+    if (remaining <= 0) throw new ActiveTimeExhausted();
+    await record(phase);
+    const started = Date.now();
+    try {
+      return await CancellationScope.withTimeout(remaining, () => action(remaining));
+    } catch (error) {
+      if (isCancellation(error) && !CancellationScope.current().consideredCancelled) throw new ActiveTimeExhausted();
+      if (isCancellation(error)) throw error;
+      throw new StageFailed(`Could not verify ${name}. Any recorded checkpoint or operation receipt is retained.`);
+    } finally {
+      activeMs += Date.now() - started;
+    }
+  }
+
+  async function resolve(reason: string, canRetry = false): Promise<Choice> {
+    decision = undefined;
+    const options: Choice[] = canRetry && activeMs < run.activeMs ? ["retry", "replan", "cancel"] : ["replan", "cancel"];
+    await record("BLOCKED", reason, options);
+    await condition(() => decision !== undefined);
+    return decision!.choice;
+  }
+
+  async function end(phase: Terminal, reason?: string) {
+    await record(phase, reason);
+    return status;
+  }
+
+  async function stop(reason: string) {
+    const choice = await resolve(reason);
+    return end(choice === "cancel" ? "CANCELLED" : "BLOCKED",
+      choice === "replan" ? "A newly approved plan is required. " + reason : reason);
+  }
+
+  async function quality(): Promise<ExecutionStatus | undefined> {
+    let prior: NonNullable<Attempt["review"]>["unresolved"] = [];
+    for (let number = 0; number <= run.maxRepairCycles; number++) {
+      const proposal = await active("EXECUTING", number ? "repair" : "implementation",
+        (remaining) => activities.propose(run, number, attempts.at(-1) ?? null, remaining));
+      proposals.push(proposal);
+      if (!proposal.sha) {
+        const reason = proposal.problem ?? "No candidate checkpoint was produced";
+        if (proposal.retryable && number < run.maxRepairCycles) {
+          const choice = await resolve(reason, true);
+          if (choice === "retry") continue;
+          return end(choice === "cancel" ? "CANCELLED" : "BLOCKED", reason);
+        }
+        return stop(reason);
+      }
+      const attempt: Attempt = { number, sha: proposal.sha, checks: [] };
+      attempts.push(attempt);
+      attempt.checks = await active("VALIDATING", "required checks", () => activities.checks(run, number, attempt.sha));
+      if (attempt.checks.some(({ status }) => status === "timeout" || status === "infrastructure")) {
+        const reason = "A required check timed out or could not run";
+        const choice = await resolve(reason, number < run.maxRepairCycles);
+        if (choice === "retry") continue;
+        return end(choice === "cancel" ? "CANCELLED" : "BLOCKED", reason);
+      }
+      if (attempt.checks.some(({ status }) => status !== "passed")) continue;
+      attempt.review = await active("REVIEWING", "independent review", () => activities.review(run, attempt, prior));
+      prior = attempt.review.unresolved;
+      if (prior.length) continue;
+      acceptance = await active("VALIDATING", "checkpoint acceptance", () => activities.accept(run, attempt));
+      return undefined;
+    }
+    return stop("Repair budget exhausted with failing checks or open findings");
+  }
+
+  try {
+    const stopped = await quality();
+    if (stopped) return stopped;
+    const request = { ...binding, checkpoints: [{ ...acceptance!, itemId: run.itemId }] };
+    const pushed = await active("DELIVERING", "integration and pull request", () => activities.deliver(request));
+    if ("phase" in pushed) {
+      deliveryOutcome = pushed.report;
+      return await stop(pushed.reason);
+    }
+    delivery = pushed;
+    stage = "integration approval";
+    await record("AWAITING_MERGE_APPROVAL");
+    await condition(() => mergeApproval !== undefined);
+    const result = await active("MERGING", "simulated merge", () => activities.finish(request, pushed, mergeApproval!));
+    deliveryOutcome = result.report;
+    if (result.phase === "BLOCKED") return await stop(result.reason);
+    mergedSha = result.mergedSha;
+    stage = "archived delivery";
+    return await end("COMPLETED");
+  } catch (error) {
+    if (isCancellation(error) && CancellationScope.current().consideredCancelled) {
+      return CancellationScope.nonCancellable(() => end("CANCELLED", "Execution cancelled. Prior evidence is retained."));
+    }
+    // Report publication failures must surface as failures. Generating another report would hide the missing evidence.
+    if (!(error instanceof ActiveTimeExhausted) && !(error instanceof StageFailed)) throw error;
+    try {
+      return await stop(error instanceof ActiveTimeExhausted ? "Active time budget exhausted" : error.message);
+    } catch (decisionError) {
+      if (isCancellation(decisionError) && CancellationScope.current().consideredCancelled) {
+        return CancellationScope.nonCancellable(() => end("CANCELLED", "Execution cancelled after the active time limit."));
+      }
+      throw decisionError;
+    }
+  }
+}

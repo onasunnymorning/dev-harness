@@ -1,0 +1,13 @@
+{
+  "name": "@dh/planning",
+  "private": true,
+  "type": "module",
+  "exports": "./dist/index.js",
+  "dependencies": {
+    "@dh/agents": "workspace:*",
+    "@dh/contracts": "workspace:*",
+    "@dh/storage": "workspace:*",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  }
+}

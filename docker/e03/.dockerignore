@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!config.json
+!config-architect.json
+!runner.mjs
+!relay.mjs
+!provider.mjs

@@ -1,0 +1,14 @@
+{
+  "name": "@dh/cli",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@dh/agents": "workspace:*",
+    "@dh/planning": "workspace:*",
+    "@dh/delivery": "workspace:*",
+    "@dh/reporting": "workspace:*",
+    "@dh/storage": "workspace:*",
+    "@temporalio/client": "1.28.0",
+    "commander": "15.1.0"
+  }
+}
