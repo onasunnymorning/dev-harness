@@ -13,7 +13,7 @@ import { DisposableGit } from "@dh/delivery/git";
 import { Planning } from "@dh/planning";
 import { LocalStore } from "@dh/storage";
 import { executionId } from "@dh/reporting";
-import { ollama } from "../e07/fixture.js";
+import { liveOllama } from "../e07/fixture.js";
 import { mockGitHub } from "../e06/mock-github.js";
 
 const workerMain = fileURLToPath(new URL("../../apps/worker/dist/e08.js", import.meta.url));
@@ -108,7 +108,7 @@ export async function fixture(options: { minutes?: number; badCheck?: boolean; p
       execution: { argv: ["node", options.protectedCheck ? "src/summary.mjs" : "src/check.mjs"], timeoutMs: 4_000, criteria: ["AC-01", "AC-02"] },
     }],
     modelRouting: {
-      maxRequests: 24, routes: [ollama], cloud: [],
+      maxRequests: 24, routes: [liveOllama], cloud: [],
       roles: {
         implementer: { alias: "code", routes: ["ollama"], fallback: false },
         repair: { alias: "code", routes: ["ollama"], fallback: false },

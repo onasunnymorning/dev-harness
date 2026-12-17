@@ -44,7 +44,9 @@ The first two checks need no listener. Both Temporal suites launch their own loo
 The [CI workflow](.github/workflows/ci.yml) runs typechecking and all E01–E08
 suites for pull requests into `main` and after updates to `main`. Its
 `Harness tests` check uses a GitHub-hosted Linux ARM64 runner, the offline
-OpenCode image, and a cloud-disabled loopback Ollama server. The tests use
+OpenCode image, and a cloud-disabled loopback Ollama server. The hosted live
+suites use a digest-pinned Qwen3.5 2B fixture selected by
+`DH_TEST_OLLAMA_FIXTURE=cpu` to fit the runner's CPU budget. The tests use
 disposable repositories and mock GitHub and cloud model endpoints.
 
 To make CI a merge gate, protect `main` with a pull request requirement and

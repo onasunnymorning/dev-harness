@@ -25,6 +25,10 @@ export const ollama = {
   ...base, outputLimit: 2048, id: "ollama", provider: "ollama", model: "qwen3:4b-instruct-2507-q4_K_M",
   digest: "0edcdef34593eac1aa2be9c7d06c432dcf81945adca5eca2f27662c18f168ba0",
 } as const satisfies ModelRoute;
+export const liveOllama = process.env.DH_TEST_OLLAMA_FIXTURE === "cpu" ? {
+  ...ollama, outputLimit: 512, model: "qwen3.5:2b-q4_K_M",
+  digest: "1e2d21a4f03ab9e4a9c1976a4b7e88f21de61d65f2c5485d8fde8942be73f1e7",
+} as const satisfies ModelRoute : ollama;
 
 type Config = {
   routes: ModelRoute[]; fallback?: boolean; allowed?: string[]; requests?: number; cents?: number; approve?: boolean;

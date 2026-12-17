@@ -91,7 +91,7 @@ jobs:
 
           for (( attempt = 0; attempt < 45; attempt++ )); do
             if curl --fail --silent --max-time 2 "http://$OLLAMA_HOST/api/status" > /dev/null; then
-              model=qwen3:4b-instruct-2507-q4_K_M
+              model=qwen3.5:2b-q4_K_M
               timeout 8m "$ollama" pull "$model"
               curl --fail --silent --show-error --max-time 120 \
                 --json "$(printf '{"model":"%s"}' "$model")" "http://$OLLAMA_HOST/api/generate" > /dev/null
@@ -106,6 +106,7 @@ jobs:
       - name: Live Ollama and E08 delivery suites
         env:
           DH_OLLAMA_ORIGIN: http://127.0.0.1:11447
+          DH_TEST_OLLAMA_FIXTURE: cpu
         run: |
           pnpm test:e07:live
           pnpm test:e08
