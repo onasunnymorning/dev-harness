@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tests:
+    name: Harness tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Install pinned dependencies
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pnpm" --no-audit --no-fund --ignore-scripts pnpm@10.30.3
+          printf '%s\n' "$RUNNER_TEMP/pnpm/node_modules/.bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/pnpm/node_modules/.bin/pnpm" install --frozen-lockfile
+
+      - name: Typecheck and foundation tests
+        run: |
+          pnpm typecheck
+          pnpm test
+
+      - name: Install the pinned Temporal CLI
+        run: |
+          archive="$RUNNER_TEMP/temporal.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --max-time 180 \
+            https://github.com/temporalio/cli/releases/download/v1.7.0/temporal_cli_1.7.0_linux_arm64.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' f78d8cf0353b4e04c9024f11e66eaba372f07efe9956de0f41cf03bd31c302f3 "$archive" \
+            | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/temporal"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/temporal" temporal
+          printf '%s\n' "$RUNNER_TEMP/temporal" >> "$GITHUB_PATH"
+
+      - name: Build the isolated OpenCode fixture
+        run: pnpm e03:image
+
+      - name: Temporal recovery and E02–E07 fixture suites
+        run: |
+          for suite in test:temporal test:e02 test:e03 test:e04 test:e05 test:e06 test:e07; do
+            pnpm "$suite"
+          done
+
+      - name: Start cloud-disabled Ollama and pull the fixture model
+        env:
+          OLLAMA_HOST: 127.0.0.1:11447
+          OLLAMA_NO_CLOUD: "1"
+          OLLAMA_GO_TEMPLATE: "1"
+          OLLAMA_CONTEXT_LENGTH: "36864"
+          OLLAMA_NUM_PARALLEL: "1"
+        run: |
+          archive="$RUNNER_TEMP/ollama.tar.zst"
+          curl --fail --silent --show-error --location --retry 3 --max-time 360 \
+            https://github.com/ollama/ollama/releases/download/v0.40.22/ollama-linux-arm64.tar.zst \
+            --output "$archive"
+          printf '%s  %s\n' 4bb660af9bfc4314f88ee6645860b95c261be56a1c8eaf1614cc97330dbaad1a "$archive" \
+            | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/ollama" "$RUNNER_TEMP/ollama-models"
+          tar --zstd -xf "$archive" -C "$RUNNER_TEMP/ollama"
+          rm "$archive"
+
+          export OLLAMA_MODELS="$RUNNER_TEMP/ollama-models"
+          ollama="$RUNNER_TEMP/ollama/bin/ollama"
+          "$ollama" serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+          pid=$!
+          printf '%s\n' "$pid" > "$RUNNER_TEMP/ollama.pid"
+
+          for (( attempt = 0; attempt < 45; attempt++ )); do
+            if curl --fail --silent --max-time 2 "http://$OLLAMA_HOST/api/status" > /dev/null; then
+              timeout 8m "$ollama" pull qwen3:4b-instruct-2507-q4_K_M
+              exit 0
+            fi
+            kill -0 "$pid" || break
+            sleep 1
+          done
+          echo "Ollama failed to start" >&2
+          exit 1
+
+      - name: Live Ollama and E08 delivery suites
+        env:
+          DH_OLLAMA_ORIGIN: http://127.0.0.1:11447
+        run: |
+          pnpm test:e07:live
+          pnpm test:e08
+
+      - name: Show Ollama diagnostics on failure
+        if: failure()
+        run: |
+          if [ -f "$RUNNER_TEMP/ollama.log" ]; then
+            tail -n 80 "$RUNNER_TEMP/ollama.log"
+          fi
+
+      - name: Stop Ollama
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/ollama.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/ollama.pid")" 2>/dev/null || true
+          fi

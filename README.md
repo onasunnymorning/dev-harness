@@ -39,6 +39,18 @@ pnpm test:e02
 
 The first two checks need no listener. Both Temporal suites launch their own loopback server in disposable directories. The E01 smoke test checks persistence of a pending execution. The E02 suite uses real workers to exercise approval gates, repair, cancellation, worker failure, server restart, and replay.
 
+### GitHub Actions
+
+The [CI workflow](.github/workflows/ci.yml) runs typechecking and all E01–E08
+suites for pull requests into `main` and after updates to `main`. Its
+`Harness tests` check uses a GitHub-hosted Linux ARM64 runner, the offline
+OpenCode image, and a cloud-disabled loopback Ollama server. The tests use
+disposable repositories and mock GitHub and cloud model endpoints.
+
+To make CI a merge gate, protect `main` with a pull request requirement and
+select `Harness tests` as a required status check after its first run. See
+[GitHub's branch protection documentation](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches).
+
 ## Run the E02 demo
 
 Start `pnpm temporal:dev` in one terminal. In a second terminal, run:
