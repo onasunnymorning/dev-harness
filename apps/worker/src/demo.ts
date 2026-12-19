@@ -7,7 +7,7 @@ import { createInterface } from "node:readline/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Client, Connection } from "@temporalio/client";
-import { approveMerge, approvePlan, featureStatus, featureWorkflowId } from "@dh/orchestration";
+import { approveMerge, approvePlan, featureStatus, featureWorkflowId, resolveFeatureBlock } from "@dh/orchestration";
 import type { FeatureInput, FeatureResult } from "@dh/orchestration";
 import { createFixture, fixturePlan } from "@dh/orchestration/fixture";
 
@@ -34,13 +34,28 @@ try {
     taskQueue, workflowIdReusePolicy: "REJECT_DUPLICATE",
   });
 
-  async function at(phase: "AWAITING_PLAN_APPROVAL" | "AWAITING_MERGE_APPROVAL") {
-    const deadline = Date.now() + 60_000;
+  const actor = userInfo().username;
+
+  async function at(phase: "AWAITING_PLAN_APPROVAL" | "AWAITING_MERGE_APPROVAL" | "COMPLETED") {
+    const activeLimit = phase === "AWAITING_MERGE_APPROVAL" ? plan.budget.maxActiveMinutes * 60_000 : 0;
+    const deadline = Date.now() + activeLimit + 60_000;
     while (Date.now() < deadline) {
       if (worker.exitCode !== null) throw new Error("The fixture worker exited");
       const status = await connection.withDeadline(deadline, () => handle.query(featureStatus));
+      if (status.phase === "BLOCKED") {
+        if (!status.binding || !status.report) throw new Error("Missing blocked decision evidence");
+        console.log(JSON.stringify(status, null, 2));
+        let choice = "";
+        while (choice !== "replan" && choice !== "cancel") {
+          choice = (await input.question("Type replan to require a new approved revision or cancel to stop: ")).trim();
+        }
+        await handle.executeUpdate(resolveFeatureBlock, {
+          args: [{ ...status.binding, report: status.report, choice, actor }],
+        });
+        return;
+      }
       if (status.phase === phase) return status;
-      if (status.phase === "BLOCKED") throw new Error(JSON.stringify(await handle.result()));
+      if ((await handle.describe()).status.name !== "RUNNING") return;
       await delay(150);
     }
     throw new Error(`Timed out waiting for ${phase}`);
@@ -55,22 +70,29 @@ try {
     }
   }
 
+  async function review() {
+    const pending = await at("AWAITING_PLAN_APPROVAL");
+    if (!pending) return;
+    const { binding } = pending;
+    if (!binding) throw new Error("No pending plan binding");
+    console.log(JSON.stringify({ plan, binding }, null, 2));
+    await confirm("Approve this plan revision?");
+    await handle.executeUpdate(approvePlan, {
+      args: [{ ...binding, schemaVersion: 1, kind: "plan", actor, approvedAt: new Date().toISOString() }],
+    });
+    const reviewed = await at("AWAITING_MERGE_APPROVAL");
+    if (!reviewed) return;
+    const { evidence } = reviewed;
+    if (!evidence) throw new Error("No pending integration evidence");
+    console.log(JSON.stringify(evidence, null, 2));
+    await confirm("Approve simulated completion for this evidence?");
+    await handle.executeUpdate(approveMerge, {
+      args: [{ ...binding, ...evidence, schemaVersion: 1, kind: "merge", actor, approvedAt: new Date().toISOString() }],
+    });
+    await at("COMPLETED");
+  }
   console.log(`Fixture and evidence directory: ${fixture.root}`);
-  const { binding } = await at("AWAITING_PLAN_APPROVAL");
-  if (!binding) throw new Error("No pending plan binding");
-  console.log(JSON.stringify({ plan, binding }, null, 2));
-  await confirm("Approve this plan revision?");
-  const actor = userInfo().username;
-  await handle.executeUpdate(approvePlan, {
-    args: [{ ...binding, schemaVersion: 1, kind: "plan", actor, approvedAt: new Date().toISOString() }],
-  });
-  const { evidence } = await at("AWAITING_MERGE_APPROVAL");
-  if (!evidence) throw new Error("No pending integration evidence");
-  console.log(JSON.stringify(evidence, null, 2));
-  await confirm("Approve simulated completion for this evidence?");
-  await handle.executeUpdate(approveMerge, {
-    args: [{ ...binding, ...evidence, schemaVersion: 1, kind: "merge", actor, approvedAt: new Date().toISOString() }],
-  });
+  await review();
   const result = await handle.result();
   console.log(JSON.stringify(result, null, 2));
   if (result.phase !== "COMPLETED") process.exitCode = 1;

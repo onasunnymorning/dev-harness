@@ -312,6 +312,39 @@ stack stopped before branch or PR publication. The regression included
 live local Ollama. See [ADR 0023](docs/decisions/0023-shared-delivery-strategy-validation.md).
 This follow-up is ready for review.
 
+#### PR #1 pause-safe child startup follow-up
+
+- [x] Require newly started E02 child workflows to receive the parent's current pause state before scheduling their first Activity.
+- [x] Preserve versioned pause acknowledgements, cancellation, and the active-time budget across startup waits and worker restart.
+- [x] Verify replay of pre-fix and updated parent and child histories and preserve standalone work-item startup.
+
+All 10 E02 tests and the full 131-test E01–E08 regression passed locally,
+including live local Ollama and simulated GitHub delivery. A test interceptor
+held back the child handle while the parent processed pause, resume, and
+pause. The child scheduled zero Activities before resume, stayed paused
+through a worker restart, and ran the expected proposal and repair once
+each. Both histories captured before the fix also replayed successfully.
+See [ADR 0024](docs/decisions/0024-pause-safe-child-workflow-startup.md).
+This follow-up is ready for review.
+
+#### PR #1 E02 blocked decisions and failure propagation
+
+- [x] Keep repair exhaustion, active-time exhaustion, and changed integration refs pending in `BLOCKED` with immutable exception evidence.
+- [x] Accept one replan or cancel decision from the recorded plan approver for the exact feature, revision, plan hash, and report. Preserve checkpoint evidence across worker and server restarts.
+- [x] Propagate unexpected failures to Temporal, including failed report publication and decision persistence. Exercise feature-level budget exhaustion through `FeatureWorkflow` for AT-11.
+
+All 12 targeted cases and all 19 E02 tests passed. The one-minute feature
+budget test retained earlier checkpoints. Fault injection verified bounded
+retries, recovery after a lost decision receipt, and failed parent and child
+executions on a workflow exception. Five pre-change histories replayed successfully.
+
+Across E01–E08, 140 tests passed including live local Ollama and simulated
+GitHub delivery. The first E03 run failed during Docker cleanup inspection.
+The container was confirmed absent, and all nine E03 tests passed on rerun
+with the original limits and assertions. See the [E02 demo](README.md#run-the-e02-demo)
+and [ADR 0025](docs/decisions/0025-durable-blocked-decisions.md).
+This follow-up is ready for review.
+
 #### PR #1 canonical plan YAML and hash stability
 
 - [x] Pin the E01 reference plan's exact YAML bytes and SHA-256 in a synthetic approval test.

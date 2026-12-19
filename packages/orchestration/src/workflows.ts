@@ -1,15 +1,16 @@
 import { approvalSchema, planSchema } from "@dh/contracts";
 import {
   ActivityCancellationType, ApplicationFailure, CancellationScope, ChildWorkflowCancellationType,
-  allHandlersFinished, condition, getExternalWorkflowHandle, isCancellation, proxyActivities,
+  ChildWorkflowFailure, TemporalFailure, allHandlersFinished, condition, getExternalWorkflowHandle, isCancellation, patched, proxyActivities,
   setHandler, startChild, workflowInfo,
 } from "@temporalio/workflow";
 import type { ChildWorkflowHandle } from "@temporalio/workflow";
 import {
-  approveMerge, approvePlan, featureStatus, featureWorkflowId, itemAtPause, pause, resume, setItemPause, workItemPaused,
+  approveMerge, approvePlan, blockChoices, featureStatus, featureWorkflowId, itemAtPause, pause, resolveFeatureBlock,
+  resume, setItemPause, workItemPaused,
 } from "./api.js";
 import type {
-  AcceptedItem, Attempt, Binding, Check, Evidence, FeatureInput, FeatureResult,
+  AcceptedItem, Attempt, Binding, BlockReport, Check, Evidence, FeatureDecision, FeatureInput, FeatureResult,
   FeatureStatus, MergeApproval, PlanApproval, Run,
 } from "./api.js";
 import type { Activities } from "./activities.js";
@@ -22,8 +23,12 @@ const activities = proxyActivities<Activities>({
   retry: { maximumAttempts: 3, maximumInterval: "3 seconds" },
 });
 
-function activeBudget(limit: number) {
+const timeLimitFailure = "E02ActiveTimeExhausted";
+const decisionPatch = "e02-blocked-decisions";
+
+function activeBudget(limit: number, checks: Check[] = []) {
   let remaining = limit;
+  const exhausted = () => ApplicationFailure.nonRetryable("Active time budget exhausted", timeLimitFailure, checks);
   function charge(ms: number) {
     remaining = Math.max(0, remaining - ms);
   }
@@ -32,13 +37,13 @@ function activeBudget(limit: number) {
     spent: () => limit - remaining,
     charge,
     async run<T>(action: () => Promise<T>): Promise<T> {
-      if (remaining === 0) throw ApplicationFailure.nonRetryable("Active time budget exhausted");
+      if (remaining === 0) throw exhausted();
       const started = Date.now();
       try {
         return await CancellationScope.withTimeout(remaining, action);
       } catch (error) {
         if (isCancellation(error) && !CancellationScope.current().consideredCancelled) {
-          throw ApplicationFailure.nonRetryable("Active time budget exhausted");
+          throw exhausted();
         }
         throw error;
       } finally {
@@ -53,14 +58,30 @@ type ItemInput = Run & {
   parentSha: string;
   activeMs: number;
   maxRepairCycles: number;
+  waitForParent?: boolean;
 };
 type ItemResult =
   | { accepted: AcceptedItem; spentMs: number }
   | { checks: Check[]; spentMs: number };
 
+function workflowFailure(error: unknown): TemporalFailure {
+  if (error instanceof TemporalFailure) return error;
+  return ApplicationFailure.nonRetryable("Unexpected E02 workflow failure", "E02WorkflowFailure");
+}
+
 export async function WorkItemWorkflow(input: ItemInput): Promise<ItemResult> {
+  try {
+    return await runItem(input);
+  } catch (error) {
+    throw workflowFailure(error);
+  }
+}
+
+async function runItem(input: ItemInput): Promise<ItemResult> {
   let paused = false;
-  let pauseVersion = 0;
+  // Version zero is the parent's initial permission to run. Older and standalone
+  // children have no startup signal in their histories.
+  let pauseVersion = input.waitForParent ? -1 : 0;
   let atPause = false;
   setHandler(workItemPaused, () => atPause);
   setHandler(setItemPause, (next, version) => {
@@ -69,18 +90,22 @@ export async function WorkItemWorkflow(input: ItemInput): Promise<ItemResult> {
       pauseVersion = version;
     }
   });
+  if (input.waitForParent) await condition(() => pauseVersion >= 0);
   async function checkpoint() {
-    if (!paused) return;
-    atPause = true;
-    const parent = workflowInfo().parent;
-    if (parent) {
-      await getExternalWorkflowHandle(parent.workflowId, parent.runId).signal(itemAtPause, input.itemId, pauseVersion);
+    while (paused) {
+      atPause = true;
+      const version = pauseVersion;
+      const parent = workflowInfo().parent;
+      if (parent) {
+        await getExternalWorkflowHandle(parent.workflowId, parent.runId).signal(itemAtPause, input.itemId, version);
+      }
+      // A resume and another pause can arrive before the acknowledgement completes.
+      await condition(() => !paused || (input.waitForParent === true && version !== pauseVersion));
     }
-    await condition(() => !paused);
     atPause = false;
   }
-  const budget = activeBudget(input.activeMs);
   const checks: Check[] = [];
+  const budget = activeBudget(input.activeMs, checks);
   for (let attempt = 0; attempt <= input.maxRepairCycles; attempt++) {
     const candidate: Attempt = {
       featureId: input.featureId, planRevision: input.planRevision, planHash: input.planHash,
@@ -124,6 +149,9 @@ export async function FeatureWorkflow({ plan: input }: FeatureInput): Promise<Fe
   let planApproval: PlanApproval | undefined;
   let mergeApproval: MergeApproval | undefined;
   let evidence: Evidence | undefined;
+  let blocked: FeatureResult | undefined;
+  let report: BlockReport | undefined;
+  let decision: FeatureResult["decision"];
   let phase: FeatureStatus["phase"] = "PREPARING_PLAN";
   let paused = false;
   let pauseVersion = 0;
@@ -138,6 +166,9 @@ export async function FeatureWorkflow({ plan: input }: FeatureInput): Promise<Fe
     ...(run && { binding: { featureId: run.featureId, planRevision: run.planRevision, planHash: run.planHash } }),
     ...(evidence && { evidence }),
     ...(activeItem && { activeItem }),
+    ...(phase === "BLOCKED" && blocked && report && !decision && {
+      reason: blocked.reason, failedItem: blocked.failedItem, report, options: blockChoices,
+    }),
   }));
   async function sendPause(target: ChildWorkflowHandle<typeof WorkItemWorkflow>, value: boolean, version: number) {
     try {
@@ -180,6 +211,21 @@ export async function FeatureWorkflow({ plan: input }: FeatureInput): Promise<Fe
     },
   });
 
+  function validateDecision(input: FeatureDecision): FeatureDecision {
+    if (phase !== "BLOCKED" || !run || !report || decision || !planApproval || !input
+      || !matchesApproval(run, input) || input.actor !== planApproval.actor || !blockChoices.includes(input.choice)
+      || input.report?.artifact !== report.artifact || input.report.sha256 !== report.sha256) {
+      throw new Error("Decision must match the pending report, approved plan, and plan approver");
+    }
+    return {
+      featureId: run.featureId, planRevision: run.planRevision, planHash: run.planHash,
+      actor: planApproval.actor, choice: input.choice, report,
+    };
+  }
+  setHandler(resolveFeatureBlock, (input) => {
+    decision = { ...validateDecision(input), decidedAt: new Date().toISOString() };
+  }, { validator: validateDecision });
+
   async function checkpoint(resumePhase: FeatureStatus["phase"]) {
     if (paused) {
       phase = "PAUSED";
@@ -195,7 +241,7 @@ export async function FeatureWorkflow({ plan: input }: FeatureInput): Promise<Fe
     return result;
   }
 
-  try {
+  async function execute(): Promise<FeatureResult> {
     const prepared = await activities.preparePlan(plan);
     run = prepared;
     phase = "AWAITING_PLAN_APPROVAL";
@@ -214,31 +260,33 @@ export async function FeatureWorkflow({ plan: input }: FeatureInput): Promise<Fe
       if (!next) throw ApplicationFailure.nonRetryable("No work item has all prerequisites");
       remaining.splice(index, 1);
       activeItem = next.id;
+      const waitForParent = patched("e02-pause-safe-child-start");
       const handle = await startChild(WorkItemWorkflow, {
         workflowId: `${expectedId}/${next.id}`,
         cancellationType: ChildWorkflowCancellationType.WAIT_CANCELLATION_COMPLETED,
         args: [{
           ...prepared, parentSha, itemId: next.id, activeMs: budget.remaining(),
           maxRepairCycles: plan.budget.maxRepairCycles,
+          ...(waitForParent && { waitForParent }),
         }],
       });
       child = handle;
-      // The start command was already issued if a pause arrived while it was starting.
-      if (paused) await sendPause(handle, true, pauseVersion);
       let result: ItemResult;
       try {
+        // Read both fields after startChild resolves, including signals handled during startup.
+        if (waitForParent || paused) await sendPause(handle, paused, pauseVersion);
         result = await handle.result();
       } finally {
         child = undefined;
-        activeItem = undefined;
         childAtPause = false;
       }
+      activeItem = undefined;
       budget.charge(result.spentMs);
       if (!("accepted" in result)) {
-        return await finish({
+        return {
           phase: "BLOCKED", items, reason: "Repair budget exhausted",
           failedItem: { id: next.id, checks: result.checks },
-        });
+        };
       }
       items.push(result.accepted);
       parentSha = result.accepted.sha;
@@ -253,14 +301,45 @@ export async function FeatureWorkflow({ plan: input }: FeatureInput): Promise<Fe
     const approved = mergeApproval;
     if (!approved) throw ApplicationFailure.nonRetryable("Missing merge approval");
     if (!await activities.finish(prepared, approved)) {
-      return await finish({ phase: "BLOCKED", items, evidence, reason: "Fixture head or base changed after review" });
+      return { phase: "BLOCKED", items, evidence, reason: "Fixture head or base changed after review" };
     }
-    return await finish({ phase: "COMPLETED", items, evidence });
+    return { phase: "COMPLETED", items, evidence };
+  }
+
+  function classifyFailure(error: unknown): FeatureResult {
+    if (isCancellation(error)) throw error;
+    // Older histories closed on any error and may already contain the outcome Activity.
+    if (!patched(decisionPatch)) return { phase: "BLOCKED", items, reason: reasonOf(error) };
+    const cause = error instanceof ChildWorkflowFailure ? error.cause : error;
+    if (!(cause instanceof ApplicationFailure && cause.type === timeLimitFailure)) throw error;
+    budget.charge(budget.remaining());
+    const checks = cause.details?.[0] as Check[];
+    return {
+      phase: "BLOCKED", items, reason: "Active time budget exhausted",
+      ...(activeItem && { failedItem: { id: activeItem, checks } }),
+    };
+  }
+
+  try {
+    const result = await execute().catch(classifyFailure);
+    if (result.phase !== "BLOCKED" || !patched(decisionPatch)) return await finish(result);
+    if (!run) throw ApplicationFailure.nonRetryable("Cannot report a block without a prepared plan");
+    activeItem = undefined;
+    blocked = result;
+    report = await activities.reportBlock(run, result, budget.spent(), plan.budget);
+    phase = "BLOCKED";
+    await condition(() => decision !== undefined);
+    if (!decision) throw ApplicationFailure.nonRetryable("Missing feature decision");
+    const outcome: FeatureResult = {
+      ...result, phase: decision.choice === "replan" ? "REPLAN_REQUIRED" : "CANCELLED", decision,
+    };
+    return await CancellationScope.nonCancellable(() => finish(outcome));
   } catch (error) {
-    if (isCancellation(error)) {
+    if (isCancellation(error) && CancellationScope.current().consideredCancelled) {
       await CancellationScope.nonCancellable(() => finish({ phase: "CANCELLED", items }));
       throw error;
     }
-    return await finish({ phase: "BLOCKED", items, reason: reasonOf(error) });
+    phase = "FAILED";
+    throw workflowFailure(error);
   }
 }

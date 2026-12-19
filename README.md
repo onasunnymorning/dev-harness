@@ -62,7 +62,20 @@ pnpm build
 pnpm e02:demo
 ```
 
-The demo prints a temporary fixture directory and the plan binding. Type `approve` at the first prompt to start the work. The mock deliberately fails its first check for each work item, then repairs it. At the second prompt, review the integration SHA, base SHA, and evidence hash. Type `approve` to record simulated completion. Other input cancels the run.
+The demo prints a temporary fixture directory and the plan binding. Type `approve` at the first prompt to start the work. The mock deliberately fails its first check for each work item, then repairs it. At the second prompt, review the integration SHA, base SHA, and evidence hash. Type `approve` to record simulated completion. Other input at either approval prompt cancels the run.
+
+To exercise a blocked decision, keep the local Temporal server running and start a fresh demo with the mock configured to fail every check.
+
+```sh
+DH_E02_ALWAYS_FAIL=1 pnpm e02:demo
+```
+
+Approve the plan. After the repair limit is reached, the demo displays the reason, attempted checks, and the name and SHA-256 hash of the exception report. The workflow stays live in `BLOCKED` until you decide. The same prompt appears when active time runs out or the reviewed base or integration head moves.
+
+- Type `replan` to close this execution as `REPLAN_REQUIRED`. Continuing the feature requires a new plan revision and fresh approval.
+- Type `cancel` to end this execution as `CANCELLED` and keep the checkpoints.
+
+Both choices end the demo with exit code 1 because simulated delivery did not complete. The demo uses the local username for approvals and decisions. E02 trusts a single local user and checks that the supplied decision actor matches the plan approver. The report (`v1-blocked.json`) and the timestamped decision in `v1-replan_required.json` or `v1-cancelled.json` are separate immutable artifacts. An unexpected failure after bounded retries fails the Temporal execution.
 
 Evidence remains under `harness/` inside the printed fixture directory. The demo uses a new bare Git repository and a dedicated task queue for each run. The worker accepts only an E02 fixture and a loopback Temporal address.
 

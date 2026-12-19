@@ -5,12 +5,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ApplicationFailure } from "@temporalio/common";
 import { Context } from "@temporalio/activity";
 import { planSchema } from "@dh/contracts";
+import type { Plan } from "@dh/contracts";
 import { canonicalizePlan } from "@dh/contracts/canonical";
 import { LocalStore } from "@dh/storage";
 import { baseRef, createCandidate, integrationRef, publishCandidate, readCandidate, readRef } from "./fixture.js";
 import type { Fixture } from "./fixture.js";
+import { blockChoices } from "./api.js";
 import type {
-  AcceptedItem, Attempt, Binding, Check, Evidence, FeatureResult, MergeApproval, PlanApproval, Run,
+  AcceptedItem, Attempt, Binding, BlockReport, Check, Evidence, FeatureResult, MergeApproval, PlanApproval, Run,
 } from "./api.js";
 
 type FixtureControls = {
@@ -160,7 +162,22 @@ export function makeActivities(fixture: Fixture, homePath: string, controls: Fix
       return true;
     },
 
+    async reportBlock(run: Run, result: FeatureResult, activeMs: number, limits: Plan["budget"]): Promise<BlockReport> {
+      const report = save(run, "blocked.json", json({
+        ...result, run, activeMs, limits, options: blockChoices,
+        guidance: "Replan to request a newly approved revision, or cancel to stop and retain the evidence.",
+      }));
+      return { artifact: report.name, sha256: report.sha256 };
+    },
+
     async outcome(run: Run, result: FeatureResult): Promise<void> {
+      if (result.decision) {
+        const { report } = result.decision;
+        const current = withStore((store) => store.getArtifact(run.featureId, name(run, "blocked.json")));
+        if (current?.artifact.name !== report.artifact || current.artifact.sha256 !== report.sha256) {
+          throw ApplicationFailure.nonRetryable("The blocked report no longer matches the decision");
+        }
+      }
       save(run, `${result.phase.toLowerCase()}.json`, json(result));
     },
   };
