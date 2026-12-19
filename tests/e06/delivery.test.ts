@@ -19,6 +19,7 @@ import { prepareGate } from "@dh/quality/gate";
 import type { Observation } from "@dh/quality/gate";
 import { LocalStore } from "@dh/storage";
 import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
+import { operationKey } from "../../packages/delivery/dist/journal.js";
 import { publishLegacyPlan } from "../e04/legacy-plan.js";
 import { mockGitHub } from "./mock-github.js";
 
@@ -237,9 +238,12 @@ it("recovers a single delivery across branch publication, ambiguous PR create, a
       (status) => status.phase !== "DELIVERING", worker.logs,
     );
     if (pending.phase !== "AWAITING_MERGE_APPROVAL") throw new Error(JSON.stringify(pending));
-    expect(pending.delivery.pull.number).toBe(1);
+    expect(pending.delivery.pull).toMatchObject({ number: 1, draft: false, headSha: head, baseSha: git.baseSha });
+    expect(api.readyRequests).toEqual([{ number: 1, operation: operationKey(request, "ready/integration") }]);
     expect(pending.delivery.integrationSha).toBe(head);
-    const recoveredReport = artifact<{ checks: ArtifactRef[] }>(home, request.featureId, pending.delivery.report);
+    const recoveredReport = artifact<{ checks: ArtifactRef[]; pull: Delivery["pull"] }>(home, request.featureId, pending.delivery.report);
+    expect(recoveredReport.pull).toEqual(pending.delivery.pull);
+    expect(pending.delivery.evidenceHash).toBe(pending.delivery.report.sha256);
     expect(recoveredReport.checks).toMatchObject([{ artifact: evidence!.name, sha256: evidence!.sha256 }]);
     expect(artifact(home, request.featureId, recoveredReport.checks[0]!)).toMatchObject({
       expected: { integrationSha: head }, observation: { status: "passed", verification: { verifierVersion: 1 } },
@@ -252,7 +256,7 @@ it("recovers a single delivery across branch publication, ambiguous PR create, a
       args: [{ ...exact, evidenceHash: "b".repeat(64) }],
     })).rejects.toMatchObject({ cause: { message: expect.stringContaining("exact pending integration") } });
     expect(api.behavior.mergeCalls).toBe(0);
-    api.ready(pending.delivery.pull.number);
+    api.setChecks(pending.delivery.pull.number);
     api.behavior.mergeFault = "hold-after";
     await handle.executeUpdate(deliveryApprovalUpdate, { args: [exact] });
     await until(() => api.records[0]?.receipt, Boolean);
@@ -268,6 +272,126 @@ it("recovers a single delivery across branch publication, ambiguous PR create, a
     });
   } finally { await worker.stop(); }
 }, 95_000);
+
+it("recovers readiness after worker loss before the mutation response and approval", async () => {
+  const { api, home, git, request } = await setup("ready-recovery");
+  const queue = "e06-ready-recovery";
+  const start = () => launch(process.execPath, [workerMain, home, git.root, api.origin, queue, address], process.env);
+  let worker = start();
+  try {
+    api.behavior.readyFault = "hold-after";
+    const client = new Client({ connection });
+    const handle = await client.workflow.start<(input: DeliveryRequest) => Promise<DeliveryStatus>>("FixtureDeliveryWorkflow", {
+      args: [request], taskQueue: queue, workflowId: "e06-ready-recovery", workflowExecutionTimeout: "60 seconds",
+    });
+    await until(() => api.records[0]?.draft, (draft) => draft === false, worker.logs);
+    await worker.stop("SIGKILL");
+    const store = new LocalStore(home);
+    try {
+      expect(store.getArtifact(request.featureId, `e06-v${request.revision}-integration.json`)).toBeUndefined();
+    } finally { store.close(); }
+    api.behavior.readyFault = "none";
+    worker = start();
+    const pending = await until(
+      () => connection.withDeadline(Date.now() + 1500, () => handle.query<DeliveryStatus>(deliveryStatusQuery)),
+      (status) => status.phase !== "DELIVERING", worker.logs,
+    );
+    expect(pending).toMatchObject({ phase: "AWAITING_MERGE_APPROVAL", delivery: { pull: { number: 1, draft: false } } });
+    expect(api.readyRequests).toEqual([{ number: 1, operation: operationKey(request, "ready/integration") }]);
+    expect(api.behavior).toMatchObject({ createCalls: 1, mergeCalls: 0 });
+    await handle.cancel();
+  } finally { await worker.stop(); }
+}, 55_000);
+
+it.each(["drop-after", "already-ready"] as const)("reconciles %s and respects a subsequent return to draft", async (scenario) => {
+  const fixture = await setup(scenario);
+  const { api, request, activities } = fixture;
+  if (scenario === "drop-after") api.behavior.readyFault = scenario;
+  else api.behavior.beforeRead = (record) => { record.draft = false; };
+  const delivery = await prepare(fixture);
+  api.behavior.beforeRead = undefined;
+  expect(delivery.pull.draft).toBe(false);
+  expect(await prepare(fixture)).toEqual(delivery);
+  api.records[0]!.draft = true;
+  api.setChecks(delivery.pull.number);
+  expect(api.records[0]!.draft).toBe(true);
+  await expect(activities.finish(request, delivery, approval(request, delivery), signal))
+    .resolves.toMatchObject({ phase: "BLOCKED", reason: /still a draft/ });
+  await expect(activities.deliver(request, signal)).resolves.toMatchObject({ phase: "BLOCKED", reason: /returned to draft/ });
+  expect(api.readyRequests).toHaveLength(scenario === "drop-after" ? 1 : 0);
+  expect(api.behavior).toMatchObject({ createCalls: 1, mergeCalls: 0 });
+  expect(api.records[0]!.draft).toBe(true);
+}, 25_000);
+
+it.each([
+  ["forbidden", /HTTP 403/], ["graphql-error", /GraphQL/],
+  ["drop-before", /unresolved/], ["false-success", /unresolved/],
+] as const)("blocks readiness on %s and never resends an unresolved intent", async (fault, reason) => {
+  const { api, request, activities, home } = await setup(fault);
+  api.behavior.readyFault = fault;
+  const result = await activities.deliver(request, signal);
+  expect(result).toMatchObject({ phase: "BLOCKED", reason });
+  expect(artifact(home, request.featureId, result.report)).toMatchObject({
+    stage: "delivery", reason, retained: { checks: [{ status: "passed" }], checkpoints: request.checkpoints },
+  });
+  api.behavior.readyFault = "none";
+  await expect(activities.deliver(request, signal)).resolves.toMatchObject({ phase: "BLOCKED", reason: /unresolved/ });
+  expect(api.records[0]!.draft).toBe(true);
+  expect(api.readyRequests).toHaveLength(1);
+  expect(api.behavior).toMatchObject({ createCalls: 1, mergeCalls: 0 });
+}, 25_000);
+
+it.each(["ownership", "closed", "head", "base", "after mutation"] as const)(
+  "rejects a changed integration PR during readiness (%s)", async (change) => {
+    const { api, git, request, home, heads } = await setup("changed-pr");
+    const head = branchFor(request, "integration");
+    const headSha = heads.get("WI-01")!;
+    git.publish(head, headSha);
+    const client = new GitHubFixturePullRequests(home, api.origin);
+    api.behavior.beforeRead = (record) => {
+      if (change === "ownership") record.body = "different owner";
+      if (change === "closed") record.closed = true;
+      if (change === "head") move(git, head, git.baseSha, headSha);
+      if (change === "base" || (change === "after mutation" && !record.draft)) move(git, "main", headSha, git.baseSha);
+    };
+    await expect(client.ensureReadyIntegration(request, {
+      head, base: "main", headSha, baseSha: git.baseSha, title: "Integration",
+    }, signal, () => {})).rejects.toThrow(/changed during readiness/);
+    expect(api.readyRequests).toHaveLength(change === "after mutation" ? 1 : 0);
+    expect(api.behavior.mergeCalls).toBe(0);
+  }, 12_000,
+);
+
+it("keeps archived draft evidence immutable and rejects its use for a new merge", async () => {
+  const fixture = await setup("legacy-approval");
+  const { api, activities, request, home } = fixture;
+  const delivery = await prepare(fixture);
+  const report = artifact<{ pull: Delivery["pull"] }>(home, request.featureId, delivery.report);
+  report.pull.draft = true;
+  const store = new LocalStore(home);
+  try {
+    const legacy = store.putArtifact(request.featureId, "legacy-integration.json", Buffer.from(JSON.stringify(report)));
+    const pending = {
+      ...delivery, pull: report.pull, evidenceHash: legacy.sha256, report: { artifact: legacy.name, sha256: legacy.sha256 },
+    };
+    api.setChecks(delivery.pull.number);
+    await expect(activities.finish(request, pending, approval(request, pending), signal))
+      .resolves.toMatchObject({ phase: "BLOCKED", reason: /fresh ready-for-review evidence/ });
+    expect(api.behavior.mergeCalls).toBe(0);
+    expect(artifact(home, request.featureId, pending.report)).toEqual(report);
+  } finally { store.close(); }
+
+  const previous = await setup("legacy-delivery");
+  const archive = new LocalStore(previous.home);
+  try {
+    const name = `e06-v${previous.request.revision}-integration.json`;
+    const saved = archive.putArtifact(previous.request.featureId, name, Buffer.from(JSON.stringify(report)));
+    await expect(previous.activities.deliver(previous.request, signal))
+      .resolves.toMatchObject({ phase: "BLOCKED", reason: /new approved revision/ });
+    expect(previous.api.readyRequests).toHaveLength(0);
+    expect(archive.getArtifact(previous.request.featureId, name)?.artifact).toEqual(saved);
+  } finally { archive.close(); }
+}, 25_000);
 
 it("incorporates dependent work items into a single PR with their reviewed ancestry", async () => {
   const fixture = await setup("single-chain", { dependencies: [[], ["WI-01"]] });
@@ -291,6 +415,10 @@ it.each(["stacked", "parallel"] as const)("publishes %s PR topology and reruns c
   expect(final.components.map(({ pull }) => pull?.base)).toEqual(wanted);
   expect(final.components.map(({ pull, itemId }) => pull?.head === branchFor(request, itemId))).toEqual(wanted.map(() => true));
   expect(api.records.length).toBe(wanted.length + 1);
+  expect(final.pull.draft).toBe(false);
+  expect(final.components.every(({ pull }) => pull?.draft === true)).toBe(true);
+  expect(api.records.filter(({ draft }) => !draft).map(({ number }) => number)).toEqual([final.pull.number]);
+  expect(api.readyRequests).toEqual([{ number: final.pull.number, operation: operationKey(request, "ready/integration") }]);
   if (strategy === "parallel") {
     expect(api.behavior.maxParallelCreates).toBeGreaterThan(1);
     expect(git.contains(heads.get("WI-02")!, heads.get("WI-01")!)).toBe(false);
@@ -301,7 +429,7 @@ it.each(["stacked", "parallel"] as const)("publishes %s PR topology and reruns c
   expect(artifact(home, request.featureId, report.checks[0]!)).toMatchObject({
     expected: { integrationSha: final.integrationSha, baseSha: git.baseSha }, observation: { status: "passed" },
   });
-  api.ready(final.pull.number);
+  api.setChecks(final.pull.number);
   const result = await fixture.activities.finish(request, final, approval(request, final), signal);
   expect(result).toMatchObject({ phase: "COMPLETED", mergedSha: final.integrationSha });
   expect(api.records.filter(({ receipt }) => receipt).map(({ number }) => number)).toEqual([final.pull.number]);
@@ -309,6 +437,131 @@ it.each(["stacked", "parallel"] as const)("publishes %s PR topology and reruns c
     components: final.components.map(({ itemId, sha, pull }) => ({ itemId, sha, pull: pull?.number, lineage: "incorporated" })),
   });
 }, 33_000);
+
+// Seed remote PRs independently of the local creation journal.
+function seedPull(fixture: Awaited<ReturnType<typeof setup>>, purpose: string, base: string) {
+  const { api, request } = fixture;
+  const record: (typeof api.records)[number] = {
+    number: api.records.length + 1, title: purpose, head: branchFor(request, purpose), base, draft: true,
+    body: `<!-- dev-harness-operation:${operationKey(request, `pull/${purpose}`)} -->`,
+  };
+  api.records.push(record);
+  return record;
+}
+
+it("blocks a retargeted child without local intent and reuses the stack after its target is restored", async () => {
+  const fixture = await setup("retarget", { strategy: "stacked", dependencies: [[], ["WI-01"]] });
+  const { request, api, activities, home, git } = fixture;
+  const parent = seedPull(fixture, "WI-01", "main");
+  const child = seedPull(fixture, "WI-02", "main");
+  const result = await activities.deliver(request, signal);
+  const reason = `PR #2 for WI-02 targets main, expected ${parent.head}`;
+  expect(result).toMatchObject({ phase: "BLOCKED", reason: expect.stringContaining(reason) });
+  expect(artifact(home, request.featureId, result.report)).toMatchObject({
+    reason: expect.stringContaining(reason), retained: { checkpoints: request.checkpoints, components: [{ pull: { number: 1 } }] },
+  });
+  expect(await activities.deliver(request, signal)).toEqual(result);
+  expect(child.base).toBe("main");
+  expect(api.behavior).toMatchObject({ createCalls: 0, mergeCalls: 0 });
+  expect(api.readyRequests).toHaveLength(0);
+  expect(git.branch(branchFor(request, "integration"))).toBeUndefined();
+
+  child.base = parent.head;
+  const restored = await prepare(fixture);
+  expect(restored.components.map(({ pull }) => pull?.number)).toEqual([1, 2]);
+  expect(restored.components[1]?.pull?.base).toBe(parent.head);
+  expect(await prepare(fixture)).toEqual(restored);
+  expect(api.records).toHaveLength(3);
+  expect(api.behavior.createCalls).toBe(1);
+  expect(api.readyRequests.map(({ number }) => number)).toEqual([3]);
+}, 30_000);
+
+it.each([
+  ["different parent", /targets .*wi-03, expected .*wi-01/],
+  ["external target", /targets release\/stable, expected .*wi-01/],
+  ["foreign marker", /conflicting pull request #2/],
+  ["closed", /unexpectedly closed/],
+  ["merged", /unexpectedly merged/],
+  ["duplicate", /Multiple pull requests/],
+  ["later page", /Multiple pull requests/],
+  ["page limit", /exceeded its reconciliation limit/],
+] as const)("rejects unsafe stacked PR discovery with %s", async (scenario, reason) => {
+  const fixture = await setup("discovery", { strategy: "stacked" });
+  const { api, request, git, heads, activities } = fixture;
+  const parent = seedPull(fixture, "WI-01", "main");
+  const child = seedPull(fixture, "WI-02", parent.head);
+  if (scenario === "different parent") {
+    child.base = branchFor(request, "WI-03");
+    // Identical SHAs must not make a different target acceptable.
+    git.publish(child.base, heads.get("WI-01")!);
+  } else if (scenario === "external target") {
+    child.base = "release/stable";
+    child.externalBaseSha = git.baseSha;
+  } else if (scenario === "foreign marker") {
+    child.body = "Unrelated PR";
+    child.base = "main";
+  } else if (scenario === "closed") child.closed = true;
+  else if (scenario === "merged") child.mergedAt = "2026-12-17T12:00:00Z";
+  else {
+    if (scenario !== "duplicate") api.behavior.pageSize = 1;
+    seedPull(fixture, "WI-02", "main");
+    if (scenario === "page limit") {
+      seedPull(fixture, "WI-02", "main");
+      seedPull(fixture, "WI-02", "main");
+    }
+  }
+  const before = structuredClone(api.records);
+  await expect(activities.deliver(request, signal)).resolves.toMatchObject({ phase: "BLOCKED", reason });
+  expect(api.records).toEqual(before);
+  expect(api.behavior).toMatchObject({ createCalls: 0, mergeCalls: 0 });
+  expect(api.readyRequests).toHaveLength(0);
+}, 15_000);
+
+it("rediscovers a retargeted stacked PR after worker loss during creation", async () => {
+  const fixture = await setup("retarget-recovery", { strategy: "stacked" });
+  const { api, home, git, request } = fixture;
+  const parent = seedPull(fixture, "WI-01", "main");
+  const queue = "e06-retarget-recovery";
+  const start = () => launch(process.execPath, [workerMain, home, git.root, api.origin, queue, address], process.env);
+  api.behavior.createFault = "hold-after";
+  let worker = start();
+  try {
+    const handle = await new Client({ connection }).workflow.start<(input: DeliveryRequest) => Promise<DeliveryStatus>>(
+      "FixtureDeliveryWorkflow", {
+        args: [request], taskQueue: queue, workflowId: "e06-retarget-recovery", workflowExecutionTimeout: "45 seconds",
+      },
+    );
+    await until(() => api.records.length, (count) => count === 2, worker.logs);
+    await worker.stop("SIGKILL");
+    const child = api.records[1]!;
+    expect(child.base).toBe(parent.head);
+    child.base = "main";
+    api.behavior.createFault = "none";
+    worker = start();
+    await expect(handle.result()).resolves.toMatchObject({
+      phase: "BLOCKED", reason: expect.stringContaining(`PR #2 for WI-02 targets main, expected ${parent.head}`),
+    });
+    expect(child.base).toBe("main");
+    expect(api.records).toHaveLength(2);
+    expect(api.behavior).toMatchObject({ createCalls: 1, mergeCalls: 0 });
+    expect(api.readyRequests).toHaveLength(0);
+    expect(git.branch(branchFor(request, "WI-03"))).toBeUndefined();
+  } finally { await worker.stop(); }
+}, 55_000);
+
+it("blocks a retargeted final PR before readiness or merge", async () => {
+  const fixture = await setup("retarget-final");
+  const { api, git, request, activities } = fixture;
+  const target = branchFor(request, "WI-01");
+  git.publish(target, git.baseSha);
+  seedPull(fixture, "integration", target);
+  await expect(activities.deliver(request, signal)).resolves.toMatchObject({
+    phase: "BLOCKED", reason: expect.stringContaining(`PR #1 for integration targets ${target}, expected main`),
+  });
+  expect(api.records).toMatchObject([{ base: target, draft: true }]);
+  expect(api.readyRequests).toHaveLength(0);
+  expect(api.behavior).toMatchObject({ createCalls: 0, mergeCalls: 0 });
+}, 20_000);
 
 it("blocks an ambiguous PR operation without sending another create request", async () => {
   const fixture = await setup("unresolved");
@@ -354,10 +607,11 @@ it("rejects failed integration, stale CI, changed policy or evidence, and concur
   const failed = await setup("gate-failure", { missingGateInput: true });
   await expect(failed.activities.deliver(failed.request, signal)).resolves.toMatchObject({ phase: "BLOCKED", reason: /integration check/ });
   expect(failed.api.behavior.createCalls).toBe(0);
+  expect(failed.api.readyRequests).toHaveLength(0);
 
   const badCI = await setup("bad-ci");
   const ci = await prepare(badCI);
-  badCI.api.ready(ci.pull.number, ["integration"], "failed");
+  badCI.api.setChecks(ci.pull.number, ["integration"], "failed");
   await expect(badCI.activities.finish(badCI.request, ci, approval(badCI.request, ci), signal))
     .resolves.toMatchObject({ phase: "BLOCKED", reason: /Required CI/ });
   expect(badCI.api.behavior.mergeCalls).toBe(0);
@@ -374,7 +628,7 @@ it("rejects failed integration, stale CI, changed policy or evidence, and concur
 
   const changed = await setup("policy");
   const pd = await prepare(changed);
-  changed.api.ready(pd.pull.number);
+  changed.api.setChecks(pd.pull.number);
   const policy = JSON.parse(readFileSync(changed.policyPath, "utf8"));
   policy.limits.maxRepairCycles = 1;
   writeFileSync(changed.policyPath, JSON.stringify(policy));
@@ -391,7 +645,7 @@ it("rejects failed integration, stale CI, changed policy or evidence, and concur
 
   const raced = await setup("base-race");
   const rd = await prepare(raced);
-  raced.api.ready(rd.pull.number);
+  raced.api.setChecks(rd.pull.number);
   const advanced = raced.git.checkpoint(raced.git.baseSha, [{ path: "src/other.mjs", content: "export const value = 0;\n" }], "other fixture writer");
   raced.api.behavior.beforeMerge = () => move(raced.git, "main", advanced, raced.git.baseSha);
   await expect(raced.activities.finish(raced.request, rd, approval(raced.request, rd), signal))
@@ -435,6 +689,112 @@ it("rechecks protected files on the integrated snapshot before final publication
   expect(api.behavior.createCalls).toBe(0);
 }, 15_000);
 
+it.each(["head", "base", "policy", "evidence", "omitted CI", "stale CI", "protection", "draft"] as const)(
+  "rechecks %s after a confirmed merge rejection", async (changed) => {
+    const fixture = await setup("retry-preflight");
+    const { api, git, request, activities } = fixture;
+    const delivery = await prepare(fixture);
+    const exact = approval(request, delivery);
+    const number = delivery.pull.number;
+    api.setChecks(number);
+    api.behavior.mergeFault = "reject-conflict";
+    const first = await activities.finish(request, delivery, exact, signal);
+    if (first.phase !== "BLOCKED" || !first.retry) throw new Error("Expected a confirmed rejection");
+    api.behavior.mergeFault = "none";
+
+    if (changed === "head" || changed === "base" || changed === "stale CI") {
+      const branch = changed === "base" ? "main" : delivery.pull.head;
+      const before = git.branch(branch)!;
+      const other = git.checkpoint(before, [{ path: "src/race.mjs", content: "export const value = 1;\n" }], "Changed fixture ref");
+      move(git, branch, other, before);
+      if (changed === "stale CI") {
+        api.setChecks(number);
+        move(git, branch, before, other);
+      }
+    } else if (changed === "policy") {
+      const policy = JSON.parse(readFileSync(fixture.policyPath, "utf8"));
+      policy.limits.maxRepairCycles++;
+      writeFileSync(fixture.policyPath, JSON.stringify(policy));
+    } else if (changed === "omitted CI") api.setChecks(number, []);
+    else if (changed === "protection") api.behavior.protected = false;
+    else if (changed === "draft") api.records[0]!.draft = true;
+
+    const reasons = {
+      head: /head or base changed/, base: /head or base changed/, policy: /policy changed/,
+      evidence: /exact pending integration/, "omitted CI": /Required CI/, "stale CI": /Required CI/,
+      protection: /Required CI/, draft: /still a draft/,
+    };
+    const second = await activities.finish(request, delivery, changed === "evidence" ? { ...exact, evidenceHash: "f".repeat(64) } : exact,
+      signal, { decisionReport: first.report, rejection: first.retry });
+    expect(second).toMatchObject({ phase: "BLOCKED", reason: expect.stringMatching(reasons[changed]) });
+    expect(second.report).not.toEqual(first.report);
+    expect(artifact(fixture.home, request.featureId, first.report)).toMatchObject({ retained: { rejection: first.retry } });
+    expect(api.behavior.mergeCalls).toBe(1);
+    expect(api.records[0]?.receipt).toBeUndefined();
+  }, 20_000,
+);
+
+it("records a second rejection durably and limits an approved merge to two submissions", async () => {
+  const { api, git, request, activities, home } = await setup("retry-limit");
+  const delivery = await activities.deliver(request, signal);
+  if ("phase" in delivery) throw new Error(delivery.reason);
+  const exact = approval(request, delivery);
+  api.setChecks(delivery.pull.number);
+  api.behavior.mergeFault = "reject-forbidden";
+  const first = await activities.finish(request, delivery, exact, signal);
+  if (first.phase !== "BLOCKED" || !first.retry) throw new Error("Expected a confirmed rejection");
+  expect(await activities.finish(request, delivery, exact, signal)).toEqual(first);
+  expect(api.behavior.mergeCalls).toBe(1);
+  const grant = { decisionReport: first.report, rejection: first.retry };
+  api.behavior.mergeFault = "reject-conflict";
+  const second = await activities.finish(request, delivery, exact, signal, grant);
+  expect(second).toMatchObject({ phase: "BLOCKED", reason: expect.stringContaining("Retry allowance exhausted") });
+  if (second.phase !== "BLOCKED") throw new Error("Unexpected fixture merge");
+  expect(second.retry).toBeUndefined();
+  api.behavior.mergeFault = "none";
+  expect(await activities.finish(request, delivery, exact, signal, grant)).toEqual(second);
+  expect(second.report).not.toEqual(first.report);
+  expect(artifact(home, request.featureId, first.retry)).toMatchObject({ attempt: 1, status: 403 });
+  const record = artifact<{ retained: { rejection: ArtifactRef } }>(home, request.featureId, second.report);
+  expect(artifact(home, request.featureId, record.retained.rejection)).toMatchObject({ attempt: 2, status: 409 });
+  expect(api.mergeRequests).toEqual([1, 2].map((attempt) => ({ attempt, operation: operationKey(request, "merge") })));
+  expect(git.branch("main")).toBe(git.baseSha);
+}, 20_000);
+
+it.each(["drop-before", "unconfirmed-conflict", "legacy intent", "dropped retry"] as const)(
+  "keeps an ambiguous merge blocked after %s", async (fault) => {
+    const fixture = await setup("merge-unresolved");
+    const { api, git, request, activities, home } = fixture;
+    const delivery = await prepare(fixture);
+    const exact = approval(request, delivery);
+    api.setChecks(delivery.pull.number);
+    let retry;
+    if (fault === "legacy intent") {
+      const store = new LocalStore(home);
+      try {
+        store.putArtifact(request.featureId, `e06-${operationKey(request, "merge")}-intent.json`, Buffer.from(JSON.stringify({
+          number: delivery.pull.number, headSha: delivery.integrationSha, baseSha: delivery.baseSha, evidenceHash: delivery.evidenceHash,
+          requiredChecks: ["integration"],
+        }) + "\n"));
+      } finally { store.close(); }
+    } else if (fault === "dropped retry") {
+      api.behavior.mergeFault = "reject-conflict";
+      const rejected = await activities.finish(request, delivery, exact, signal);
+      if (rejected.phase !== "BLOCKED" || !rejected.retry) throw new Error("Expected a confirmed rejection");
+      retry = { decisionReport: rejected.report, rejection: rejected.retry };
+      api.behavior.mergeFault = "drop-before";
+    } else api.behavior.mergeFault = fault;
+    const blocked = await activities.finish(request, delivery, exact, signal, retry);
+    expect(blocked).toMatchObject({ phase: "BLOCKED", reason: expect.stringContaining("outcome is unresolved") });
+    if (blocked.phase !== "BLOCKED") throw new Error("Unexpected fixture merge");
+    expect(blocked.retry).toBeUndefined();
+    api.behavior.mergeFault = "none";
+    expect(await activities.finish(request, delivery, exact, signal, retry)).toEqual(blocked);
+    expect(api.behavior.mergeCalls).toBe(fault === "legacy intent" ? 0 : fault === "dropped retry" ? 2 : 1);
+    expect(git.branch("main")).toBe(git.baseSha);
+  }, 20_000,
+);
+
 it("redacts delivery failure and conflict diagnostics before archiving them", async () => {
   const failed = await setup("masked-failure");
   failed.git.integrate = () => { throw new Error('Transport failed {"apiKey":"DELIVERY_CANARY"}'); };
@@ -470,7 +830,7 @@ it.each(["legacy verifier", "wrong check bundle", "wrong integration SHA"])("blo
     report.checks[0] = { ...check, artifact: replacement.name, sha256: replacement.sha256 };
     const revised = store.putArtifact(request.featureId, "synthetic-stale-integration.json", Buffer.from(JSON.stringify(report)));
     const pending = { ...delivery, evidenceHash: revised.sha256, report: { artifact: revised.name, sha256: revised.sha256 } };
-    api.ready(delivery.pull.number);
+    api.setChecks(delivery.pull.number);
     await expect(fixture.activities.finish(request, pending, approval(request, pending), signal)).resolves.toMatchObject({
       phase: "BLOCKED", reason: expect.stringMatching(caseName === "wrong integration SHA"
         ? /approved head and base/ : /current verifier/),
@@ -483,7 +843,7 @@ it.each(["legacy verifier", "wrong check bundle", "wrong integration SHA"])("blo
 it("refuses an unexpected branch head, matching PR owned by another operation, and any live API URL", async () => {
   const fixture = await setup("mismatch");
   const delivery = await prepare(fixture);
-  fixture.api.ready(delivery.pull.number);
+  fixture.api.setChecks(delivery.pull.number);
   const other = fixture.git.checkpoint(fixture.git.baseSha, [{ path: "src/other.mjs", content: "export const value = 0;\n" }], "other fixture head");
   move(fixture.git, delivery.pull.head, other, delivery.integrationSha);
   await expect(fixture.activities.finish(fixture.request, delivery, approval(fixture.request, delivery), signal))

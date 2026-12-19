@@ -6,12 +6,19 @@ import type { Receipt } from "@dh/delivery";
 import type { DisposableGit } from "@dh/delivery/git";
 
 type Record = {
-  number: number; head: string; base: string; body: string; title: string; draft: boolean; receipt?: Receipt;
+  number: number; head: string; base: string; body: string; title: string; draft: boolean; closed?: boolean; receipt?: Receipt;
+  mergedAt?: string; externalBaseSha?: string;
 };
 type Fault = "none" | "drop-before" | "hold-after";
+type ReadyFault = Fault | "drop-after" | "forbidden" | "graphql-error" | "false-success";
+type MergeFault = Fault | "reject-conflict" | "reject-forbidden" | "unconfirmed-conflict";
 const repository = "fixture/delivery";
 const root = `/repos/${repository}/pulls`;
 const serverRequiredChecks = ["integration"];
+
+function isClosed(record: Record) {
+  return Boolean(record.closed || record.mergedAt || record.receipt);
+}
 
 function send(response: ServerResponse, code: number, body: unknown) {
   response.writeHead(code, { "content-type": "application/json" });
@@ -32,20 +39,26 @@ async function json<T>(request: IncomingMessage): Promise<T> {
 export async function mockGitHub(git: DisposableGit) {
   const records: Record[] = [];
   const checks = new Map<number, { ids: string[]; headSha: string; baseSha: string; state: "passed" | "failed" }>();
+  const mergeRequests: { operation: string; attempt: number }[] = [];
+  const readyRequests: { number: number; operation: string }[] = [];
   const behavior = {
-    createFault: "none" as Fault, mergeFault: "none" as Fault, protected: true,
+    createFault: "none" as Fault, mergeFault: "none" as MergeFault, protected: true,
+    readyFault: "none" as ReadyFault,
+    beforeRead: undefined as ((record: Record) => void) | undefined,
     beforeMerge: undefined as (() => void) | undefined,
     createCalls: 0, mergeCalls: 0, maxParallelCreates: 0,
+    pageSize: 30,
   };
   let activeCreates = 0;
   let origin = "";
   function view(record: Record) {
     return {
-      number: record.number, html_url: `${origin}/fixture/delivery/pull/${record.number}`,
-      state: record.receipt ? "closed" : "open", merged: Boolean(record.receipt),
+      number: record.number, node_id: `PR_${record.number}`, html_url: `${origin}/fixture/delivery/pull/${record.number}`,
+      state: isClosed(record) ? "closed" : "open", merged: Boolean(record.receipt),
+      merged_at: record.mergedAt ?? null,
       draft: record.draft, body: record.body, title: record.title,
       head: { ref: record.head, sha: git.branch(record.head), repo: { full_name: repository } },
-      base: { ref: record.base, sha: git.branch(record.base), repo: { full_name: repository } },
+      base: { ref: record.base, sha: record.externalBaseSha ?? git.branch(record.base), repo: { full_name: repository } },
     };
   }
   function status(record: Record) {
@@ -62,8 +75,16 @@ export async function mockGitHub(git: DisposableGit) {
     if (pathname === root && request.method === "GET") {
       const head = url.searchParams.get("head");
       const base = url.searchParams.get("base");
-      const values = records.filter((item) => (!head || head === `fixture:${item.head}`) && (!base || base === item.base));
-      return send(response, 200, values.map(view));
+      const state = url.searchParams.get("state") ?? "open";
+      const values = records.filter((item) => (!head || head === `fixture:${item.head}`) && (!base || base === item.base)
+        && (state === "all" || state === (isClosed(item) ? "closed" : "open")));
+      const page = Number(url.searchParams.get("page") ?? 1);
+      const size = Math.min(behavior.pageSize, Number(url.searchParams.get("per_page") ?? 30));
+      if (page * size < values.length) {
+        url.searchParams.set("page", String(page + 1));
+        response.setHeader("link", `<${url.href}>; rel="next"`);
+      }
+      return send(response, 200, values.slice((page - 1) * size, page * size).map(view));
     }
     if (pathname === root && request.method === "POST") {
       behavior.createCalls++;
@@ -83,26 +104,60 @@ export async function mockGitHub(git: DisposableGit) {
         return send(response, 201, view(record));
       } finally { activeCreates--; }
     }
+    if (pathname === "/graphql" && request.method === "POST") {
+      const { query, variables } = await json<{
+        query: string; variables: { input: { pullRequestId: string; clientMutationId: string } };
+      }>(request);
+      const { pullRequestId, clientMutationId } = variables.input;
+      const target = records.find((item) => `PR_${item.number}` === pullRequestId);
+      if (!query.includes("markPullRequestReadyForReview(input: $input)") || !target || !/^[0-9a-f]{64}$/.test(clientMutationId)) {
+        return send(response, 400, { message: "Invalid readiness mutation" });
+      }
+      readyRequests.push({ number: target.number, operation: clientMutationId });
+      const fault = behavior.readyFault;
+      if (fault === "drop-before") return response.destroy();
+      if (fault === "forbidden") return send(response, 403, { message: "Forbidden" });
+      if (fault === "graphql-error" || isClosed(target) || !target.draft) {
+        return send(response, 200, { data: null, errors: [{ message: "Cannot mark ready" }] });
+      }
+      if (fault !== "false-success") target.draft = false;
+      if (fault === "drop-after") return response.destroy();
+      if (fault === "hold-after") return;
+      return send(response, 200, {
+        data: { markPullRequestReadyForReview: { clientMutationId, pullRequest: { id: pullRequestId, isDraft: false } } },
+      });
+    }
     const ends = /^(\/repos\/fixture\/delivery\/pulls|\/_fixture\/(?:merge|ci))\/(\d+)$/.exec(pathname);
     const record = records.find((item) => item.number === Number(ends?.[2]));
     if (!record) return send(response, 404, { message: "Not found" });
-    if (ends?.[1] === root && request.method === "GET") return send(response, 200, view(record));
+    if (ends?.[1] === root && request.method === "GET") {
+      behavior.beforeRead?.(record);
+      return send(response, 200, view(record));
+    }
     if (ends?.[1] === "/_fixture/ci" && request.method === "GET") return send(response, 200, status(record));
     if (ends?.[1] !== "/_fixture/merge") return send(response, 404, { message: "Not found" });
     if (request.method === "GET") return send(response, record.receipt ? 200 : 404, record.receipt ?? { message: "No receipt" });
     if (request.method !== "POST") return send(response, 405, { message: "Unsupported request" });
     behavior.mergeCalls++;
-    const input = await json<Omit<Receipt, "mergedSha"> & { requiredChecks: string[] }>(request);
+    const input = await json<Omit<Receipt, "mergedSha"> & { requiredChecks: string[]; attempt: number }>(request);
+    mergeRequests.push({ operation: input.operation, attempt: input.attempt });
+    const reject = (code: 403 | 409) => send(response, code, {
+      outcome: "rejected-before-write", operation: input.operation, attempt: input.attempt,
+    });
     behavior.beforeMerge?.();
     const current = view(record);
     const ci = status(record);
-    if (record.receipt || record.draft || record.base !== "main" || !record.head.endsWith("/integration") || current.head.sha !== input.headSha
+    if (record.receipt) return send(response, 409, { message: "A fixture merge receipt already exists" });
+    if (record.draft || isClosed(record) || record.base !== "main" || !record.head.endsWith("/integration") || current.head.sha !== input.headSha
       || current.base.sha !== input.baseSha || !ci.protected
       || !serverRequiredChecks.every((id) => input.requiredChecks.includes(id) && ci.checks.some((check) =>
         check.id === id && check.state === "passed" && check.headSha === input.headSha && check.baseSha === input.baseSha
       ))) {
-      return send(response, 409, { message: "Fixture refs or branch protection changed" });
+      return reject(409);
     }
+    if (behavior.mergeFault === "reject-conflict") return reject(409);
+    if (behavior.mergeFault === "reject-forbidden") return reject(403);
+    if (behavior.mergeFault === "unconfirmed-conflict") return send(response, 409, { message: "Unconfirmed fixture conflict" });
     if (behavior.mergeFault === "drop-before") return response.destroy();
     try {
       record.receipt = {
@@ -127,14 +182,13 @@ export async function mockGitHub(git: DisposableGit) {
   if (!address || typeof address === "string") throw new Error("Expected fixture API TCP address");
   origin = `http://127.0.0.1:${address.port}`;
   return {
-    origin, behavior, records,
-    ready(number: number, ids = ["integration"], state: "passed" | "failed" = "passed") {
+    origin, behavior, records, mergeRequests, readyRequests,
+    setChecks(number: number, ids = ["integration"], state: "passed" | "failed" = "passed") {
       const record = records.find((item) => item.number === number);
       if (!record) throw new Error("Expected a fixture PR");
       const headSha = git.branch(record.head);
       const baseSha = git.branch(record.base);
       if (!headSha || !baseSha) throw new Error("Expected published refs");
-      record.draft = false;
       checks.set(number, { ids, state, headSha, baseSha });
     },
     async close() {

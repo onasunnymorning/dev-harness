@@ -167,6 +167,10 @@ pnpm test:e06
 
 The suite starts its own disposable Temporal server and a loopback GitHub API double. It seeds reviewed checkpoint artifacts in the E05 format, approves the E04 delivery plan, and runs actual required checks on the integrated Git revision inside offline Docker. The tests exercise a single PR, a stack whose children target their immediate parent, and independent parallel component PRs. A multiple-parent stack item or a parallel item with dependencies is rejected before publication.
 
+Delivery looks for existing PRs by source branch across all states. If a stacked PR now targets a different branch, delivery stops and reports the expected and actual targets. Restore the approved target and revisions to reuse the PR on the next reconciliation, or approve a revised plan for a deliberate change. The harness leaves the existing PR intact. See [ADR 0027](docs/decisions/0027-pull-request-topology.md).
+
+After integration checks pass, the harness marks the final PR ready for review and verifies its state before requesting merge approval. Component PRs stay drafts. Passing CI does not change draft status. Returning the final PR to draft blocks merge. If an older pending report recorded a draft, approve a new plan revision to generate fresh evidence. See [ADR 0026](docs/decisions/0026-pull-request-readiness.md).
+
 The fixture worker is `pnpm e06:worker <harness-home> <fixture-directory> <mock-api-url> <task-queue> [127.0.0.1:port]`. Its adapter accepts only a loopback HTTP endpoint. The mock uses Git compare-and-set to simulate updating its protected base. The completion record distinguishes the final PR from components incorporated into it. Running the suite requires no GitHub credentials or live repository.
 
 ## Verify E07 model routing

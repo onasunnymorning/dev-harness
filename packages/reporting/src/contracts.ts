@@ -7,6 +7,7 @@ import type { Attempt, Run } from "@dh/quality";
 export const executionQuery = "executionStatus";
 export const decisionUpdate = "resolveExecutionDecision";
 export const mergeUpdate = "approveExecutionMerge";
+export const mergeStage = "simulated merge";
 export const pauseSignal = "pauseExecution";
 export const resumeSignal = "resumeExecution";
 export const executionId = (binding: Binding) => `execution/${binding.featureId}/v${binding.revision}`;

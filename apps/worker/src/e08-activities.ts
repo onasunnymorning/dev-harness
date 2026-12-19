@@ -5,14 +5,14 @@ import type { CodingAgent } from "@dh/agents";
 import { ExecutionApprovalError, Planning } from "@dh/planning";
 import { ModelLedger, RoutedCodingAgent } from "@dh/providers";
 import { qualityPipeline } from "@dh/quality/activities";
-import { bindingSchema, branchFor } from "@dh/delivery";
-import type { Binding } from "@dh/delivery";
+import { artifactSchema, bindingSchema, branchFor } from "@dh/delivery";
+import type { ArtifactRef, Binding, Delivery, MergeApproval, MergeRetry } from "@dh/delivery";
 import { deliveryActivities } from "@dh/delivery/activities";
 import type { DisposableGit } from "@dh/delivery/git";
 import type { Attempt, Run } from "@dh/quality";
 import type { Proposal, Snapshot } from "@dh/reporting";
-import { publicText } from "@dh/reporting";
-import { publishReport } from "@dh/reporting/local";
+import { mergeStage, publicText } from "@dh/reporting";
+import { listReports, publishReport } from "@dh/reporting/local";
 import { CurrentPlanApprovalError, LocalStore } from "@dh/storage";
 import { policyFailureReasons } from "./e08-failures.js";
 import type { PolicyFailureType } from "./e08-failures.js";
@@ -56,6 +56,32 @@ export function executionActivities(home: string, git: DisposableGit, mockApi: s
       || files.some(({ path, content }) => path !== featureSource && baseFiles.get(path) !== content)) {
       throw policyFailure("e08:protected-file");
     }
+  }
+
+  function validateMergeRetry(binding: Binding, delivery: Delivery, approval: MergeApproval, retry: MergeRetry): void {
+    const matches = (left: ArtifactRef | undefined, right: ArtifactRef) =>
+      left?.artifact === right.artifact && left.sha256 === right.sha256;
+    const decisionReport = artifactSchema.parse(retry.decisionReport);
+    const rejection = artifactSchema.parse(retry.rejection);
+    const store = new LocalStore(home);
+    try {
+      const reports = listReports(store, binding.featureId, binding.revision);
+      const blocked = reports.find(({ ref }) => matches(ref, decisionReport))?.report;
+      const current = reports.at(-1)?.report;
+      const decision = current?.decisions.at(-1);
+      if (blocked?.phase !== "BLOCKED" || blocked.stage !== mergeStage || !blocked.options?.includes("retry")
+        || JSON.stringify(blocked.binding) !== JSON.stringify(asBinding(binding))
+        || JSON.stringify(blocked.delivery) !== JSON.stringify(delivery) || JSON.stringify(blocked.mergeApproval) !== JSON.stringify(approval)
+        || current?.phase !== "MERGING" || current.stage !== mergeStage || decision?.choice !== "retry"
+        || !matches(decision.evidence, decisionReport) || !blocked.deliveryOutcome || !matches(current.deliveryOutcome, blocked.deliveryOutcome)) {
+        throw new Error("Merge retry requires the recorded decision on the current blocked report");
+      }
+      const outcome = store.getArtifact(binding.featureId, blocked.deliveryOutcome.artifact);
+      if (outcome?.artifact.sha256 !== blocked.deliveryOutcome.sha256
+        || !matches((JSON.parse(outcome.content.toString()) as { retained?: { rejection?: ArtifactRef } }).retained?.rejection, rejection)) {
+        throw new Error("Merge retry requires the rejection named in the blocked report");
+      }
+    } finally { store.close(); }
   }
 
   const quality = qualityPipeline(home, {
@@ -208,8 +234,11 @@ export function executionActivities(home: string, git: DisposableGit, mockApi: s
     deliver(request: Parameters<typeof deliver.deliver>[0]) {
       return heartbeat((signal) => deliver.deliver(request, signal));
     },
-    finish(...[request, delivery, approval]: Spread<Parameters<typeof deliver.finish>>) {
-      return heartbeat((signal) => deliver.finish(request, delivery, approval, signal));
+    finish(request: Parameters<typeof deliver.finish>[0], delivery: Delivery, approval: MergeApproval, retry?: MergeRetry) {
+      return heartbeat((signal) => {
+        if (retry) validateMergeRetry(request, delivery, approval, retry);
+        return deliver.finish(request, delivery, approval, signal, retry);
+      });
     },
     report(generation: number, snapshot: Snapshot) {
       return heartbeat(async (signal) => {
@@ -229,8 +258,6 @@ export function executionActivities(home: string, git: DisposableGit, mockApi: s
     },
   };
 }
-
-type Spread<T extends unknown[]> = T extends [...infer Args, AbortSignal] ? Args : never;
 
 function asBinding({ featureId, revision, planHash, policyHash }: Binding): Binding {
   return { featureId, revision, planHash, policyHash };

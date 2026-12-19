@@ -93,6 +93,8 @@ it("delivers a real local CLI improvement and recovers checkpoints, PRs and noti
     await runtime.cli(test, "resume", binding.featureId);
     await until(() => api.records.length, (records) => records === 1, second.logs);
     expect(api.behavior.createCalls).toBe(1);
+    expect(api.records[0]?.draft).toBe(true);
+    expect(api.readyRequests).toHaveLength(0);
     await second.stop("SIGKILL");
     api.behavior.createFault = "none";
 
@@ -105,6 +107,9 @@ it("delivers a real local CLI improvement and recovers checkpoints, PRs and noti
     const pending = await until(readStatus, (status) => status.phase === "AWAITING_MERGE_APPROVAL", recovered.logs);
     expect((await runtime.handle(binding).describe()).runId).toBe(executionRun);
     expect(pending.delivery?.integrationSha).toBe(head);
+    expect(pending.delivery?.pull).toMatchObject({ number: 1, draft: false, headSha: head, baseSha: git.baseSha });
+    expect(api.records[0]?.draft).toBe(false);
+    expect(api.readyRequests).toHaveLength(1);
     expect(reports().filter(({ report }) => report.notification?.kind === "approval")).toHaveLength(1);
     expect(api.behavior.createCalls).toBe(1);
     expect(api.behavior.mergeCalls).toBe(0);
@@ -120,11 +125,37 @@ it("delivers a real local CLI improvement and recovers checkpoints, PRs and noti
     };
     await expect(runtime.handle(binding).executeUpdate(mergeUpdate, { args: [stale] }))
       .rejects.toMatchObject({ cause: { message: expect.stringContaining("exact pending integration") } });
-    api.ready(pending.delivery!.pull.number);
+    api.setChecks(pending.delivery!.pull.number);
+    api.behavior.mergeFault = "reject-forbidden";
     await runtime.cli(test, "merge", "approve", binding.featureId, digest);
-    await expect(runtime.handle(binding).result()).resolves.toMatchObject({ phase: "COMPLETED" });
-    expect(api.behavior.createCalls).toBe(1);
+    const blocked = await until(readStatus, (value) => value.phase === "BLOCKED" && Boolean(value.options?.length), recovered.logs);
+    expect(blocked).toMatchObject({ reason: expect.stringContaining("403"), options: ["retry", "replan", "cancel"] });
     expect(api.behavior.mergeCalls).toBe(1);
+    expect(git.branch("main")).toBe(git.baseSha);
+    const rejected = reports().at(-1)!.report.deliveryOutcome!;
+    const originalRejection = store.getArtifact(binding.featureId, rejected.artifact)!;
+    expect(originalRejection.artifact.sha256).toBe(rejected.sha256);
+    expect((await runtime.cli(test, "report", binding.featureId)).stdout).toContain("one more simulated merge submission");
+    await recovered.stop("SIGKILL");
+    const retryWorker = runtime.worker(test, queue);
+    expect(await until(readStatus, (value) => value.phase === "BLOCKED", retryWorker.logs)).toEqual(blocked);
+    expect(reports().filter(({ report }) => report.notification?.kind === "decision")).toHaveLength(1);
+    await expect(runtime.handle(binding).executeUpdate(decisionUpdate, {
+      args: [{ binding, evidence: pending.report!, choice: "retry", actor: "test" }],
+    })).rejects.toMatchObject({ cause: { message: expect.stringContaining("current escalation") } });
+    expect(api.behavior.mergeCalls).toBe(1);
+    api.behavior.mergeFault = "none";
+    await runtime.cli(test, "decision", binding.featureId, "retry", blocked.report!.sha256);
+    await expect(runtime.handle(binding).executeUpdate(decisionUpdate, {
+      args: [{ binding, evidence: blocked.report!, choice: "retry", actor: "test" }],
+    })).rejects.toThrow();
+    await expect(runtime.handle(binding).result()).resolves.toMatchObject({ phase: "COMPLETED" });
+    expect(api.readyRequests).toHaveLength(1);
+    expect(api.behavior.createCalls).toBe(1);
+    expect(api.behavior.mergeCalls).toBe(2);
+    expect(api.mergeRequests.map(({ attempt }) => attempt)).toEqual([1, 2]);
+    expect(api.mergeRequests[0]?.operation).toBe(api.mergeRequests[1]?.operation);
+    expect(store.getArtifact(binding.featureId, rejected.artifact)).toEqual(originalRejection);
     expect(git.branch("main")).toEqual(head);
     expect(git.branch(work)).toEqual(head);
     expect(git.snapshot(head!).find(({ path }) => path === "src/summary.mjs")?.content).not.toEqual(test.baseline.original);
@@ -135,6 +166,7 @@ it("delivers a real local CLI improvement and recovers checkpoints, PRs and noti
       phase: "COMPLETED", mergedSha: head, modelLimitCents: 0,
       accounting: { estimatedMicros: 0, reservedMicros: 0, inputTokens: expect.any(Number) },
       mergeApproval: { evidenceHash: digest }, notification: { kind: "completed" },
+      decisions: [{ choice: "retry", evidence: blocked.report }],
       delivery: { components: [{ itemId: "WI-01", sha: head, lineage: "incorporated" }] },
     });
     expect(completed.report.accounting.inputTokens).toBeGreaterThan(0);

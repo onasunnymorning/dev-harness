@@ -20,6 +20,7 @@ export type Binding = z.infer<typeof bindingSchema>;
 export type DeliveryRequest = z.infer<typeof deliveryRequestSchema>;
 export type ArtifactRef = z.infer<typeof artifactSchema>;
 export type MergeApproval = Extract<Approval, { kind: "merge" }>;
+export type MergeRetry = { decisionReport: ArtifactRef; rejection: ArtifactRef };
 export type Evidence = Pick<MergeApproval, "baseSha" | "integrationSha" | "evidenceHash">;
 
 export const branchName = z.string().regex(/^(?:main|codex\/feat-[0-9]+\/v[0-9]+\/(?:wi-[0-9]+|integration))$/).max(100);
@@ -37,7 +38,7 @@ export type Delivery = Evidence & {
 export type DeliveryStatus =
   | { phase: "DELIVERING" }
   | { phase: "AWAITING_MERGE_APPROVAL"; delivery: Delivery }
-  | { phase: "BLOCKED"; reason: string; report: ArtifactRef }
+  | { phase: "BLOCKED"; reason: string; report: ArtifactRef; retry?: ArtifactRef }
   | { phase: "COMPLETED"; delivery: Delivery; mergedSha: string; report: ArtifactRef };
 
 export type Receipt = { operation: string; headSha: string; baseSha: string; evidenceHash: string; mergedSha: string };

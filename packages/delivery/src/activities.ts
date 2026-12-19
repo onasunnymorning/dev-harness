@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { redactCredentials } from "@dh/contracts/redaction";
 import { Planning, parsePlanningPolicy } from "@dh/planning";
@@ -8,11 +9,11 @@ import { LocalStore } from "@dh/storage";
 import { z } from "zod";
 import { artifactSchema, assertDeliveryApproval, branchFor, deliveryRequestSchema, oid, orderItems } from "./contracts.js";
 import type {
-  ArtifactRef, Binding, Component, Delivery, DeliveryRequest, DeliveryStatus, MergeApproval, Pull,
+  ArtifactRef, Binding, Component, Delivery, DeliveryRequest, DeliveryStatus, MergeApproval, MergeRetry, Pull,
 } from "./contracts.js";
 import { DisposableGit, IntegrationConflict } from "./git.js";
 import { GitHubFixturePullRequests, SimulatedMerge } from "./github.js";
-import { OperationBlocked } from "./journal.js";
+import { OperationBlocked, WriteRejected } from "./journal.js";
 
 const reviewedCheckpoint = z.strictObject({
   binding: z.strictObject({
@@ -126,9 +127,14 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
       await delay(60_000, undefined, { signal });
     }
   }
-  function blocked(binding: Binding, stage: "delivery" | "merge", reason: string, retained: Retained): Stopped {
+  function blocked(binding: Binding, stage: "delivery" | "merge", reason: string, retained: Retained, retry?: ArtifactRef): Stopped {
+    const name = `blocked-${stage}`;
     const record = redactBlocked({ binding, stage, reason, retained });
-    return { phase: "BLOCKED", reason: record.reason, report: save(binding, `blocked-${stage}`, record) };
+    const existing = withStore((store) => store.getArtifact(binding.featureId, `${prefix(binding)}-${name}.json`));
+    const report = existing && same(redactBlocked(JSON.parse(existing.content.toString()) as typeof record), record)
+      ? { artifact: existing.artifact.name, sha256: existing.artifact.sha256 }
+      : save(binding, stage === "merge" || existing ? `${name}-${createHash("sha256").update(JSON.stringify(record)).digest("hex")}` : name, record);
+    return { phase: "BLOCKED", reason: record.reason, report, ...(retry && { retry }) };
   }
 
   return {
@@ -220,9 +226,13 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
           }
         }
         if (checks.some((check) => check.status !== "passed")) throw new OperationBlocked("A required integration check did not pass");
+        const previous = withStore((store) => store.getArtifact(binding.featureId, `${prefix(binding)}-integration.json`));
+        if (previous && (JSON.parse(previous.content.toString()) as Report).pull.draft !== false) {
+          throw new OperationBlocked("Archived draft evidence requires a new approved revision");
+        }
         approved(binding);
         await publish(final, integrationSha, signal);
-        const pull = await prs.ensure(binding, "integration", {
+        const pull = await prs.ensureReadyIntegration(binding, {
           head: final, base: "main", headSha: integrationSha, baseSha: git.baseSha, title: `${binding.featureId} integration`,
         }, signal, () => checkPublication(binding, final, integrationSha, "main", git.baseSha));
         const incorporated = components.map((entry) => ({ ...entry, lineage: "incorporated" as const }));
@@ -246,7 +256,7 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
       }
     },
 
-    async finish(request: DeliveryRequest, delivery: Delivery, approval: MergeApproval, signal: AbortSignal): Promise<Finished | Stopped> {
+    async finish(request: DeliveryRequest, delivery: Delivery, approval: MergeApproval, signal: AbortSignal, retry?: MergeRetry): Promise<Finished | Stopped> {
       const binding = bindingOf(request);
       try {
         assertDeliveryApproval(binding, delivery, approval);
@@ -274,7 +284,7 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
             throw new OperationBlocked("Integration checks do not match the approved head and base");
           }
         }
-        const receipt = await merges.apply(binding, delivery, ids, () => { approved(binding); }, signal);
+        const receipt = await merges.apply(binding, delivery, ids, () => { approved(binding); }, signal, retry);
         const current = git.branch("main");
         if (!current || !git.contains(current, receipt.mergedSha)) {
           throw new OperationBlocked("Protected fixture base does not contain the recorded merge");
@@ -288,7 +298,9 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
         return { phase: "COMPLETED", delivery, mergedSha: receipt.mergedSha, report: archived };
       } catch (error) {
         signal.throwIfAborted();
-        return blocked(binding, "merge", error instanceof Error ? error.message : "Simulated merge stopped", { delivery, approval });
+        return blocked(binding, "merge", error instanceof Error ? error.message : "Simulated merge stopped", {
+          delivery, approval, ...(retry && { retry }), ...(error instanceof WriteRejected && { rejection: error.evidence }),
+        }, !retry && error instanceof WriteRejected && error.attempt === 1 ? error.evidence : undefined);
       }
     },
   };

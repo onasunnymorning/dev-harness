@@ -283,6 +283,20 @@ an incomplete check log at the capture limit, and masked CLI views of archived
 reports. See [ADR 0020](docs/decisions/0020-redact-diagnostic-evidence.md).
 This follow-up is ready for review.
 
+#### PR #1 rejected merge follow-up
+
+- [x] Record a confirmed pre-write rejection against its simulated merge intent and retain ambiguous intents for receipt reconciliation.
+- [x] Allow one evidence-bound E08 retry decision, with fresh approval, ref, PR, protection, and CI checks before submission.
+- [x] Preserve distinct blocked outcomes and reuse their evidence on recovery.
+
+All 15 targeted acceptance cases passed. E01–E07 passed on the full run and all
+12 E08 tests passed on rerun, for 107 passing tests across E01–E08. The first E08
+run timed out waiting for the active-time fixture's checkpoint. The rerun passed
+with the same assertions and time limits. Verification used disposable Git
+repositories, mock GitHub, and local Ollama. See
+[ADR 0021](docs/decisions/0021-confirmed-merge-retry.md). This follow-up is ready
+for review.
+
 #### PR #1 paid model reservation follow-up
 
 - [x] Release reserved spend only on definitive pre-dispatch failure or a matched, confirmed non-billable mock response. Retain request and time accounting.
@@ -343,6 +357,42 @@ GitHub delivery. The first E03 run failed during Docker cleanup inspection.
 The container was confirmed absent, and all nine E03 tests passed on rerun
 with the original limits and assertions. See the [E02 demo](README.md#run-the-e02-demo)
 and [ADR 0025](docs/decisions/0025-durable-blocked-decisions.md).
+This follow-up is ready for review.
+
+#### PR #1 draft PR readiness and reconciliation
+
+- [x] Mark only the final integration PR ready after approved checks pass. Verify ownership, open state, head and base before recording the approval evidence.
+- [x] Reconcile readiness after an interrupted response or worker restart. Block unresolved writes and respect a later return to draft.
+- [x] Separate mock CI results from draft status and reject new merge submissions backed by archived draft evidence.
+
+All 16 targeted cases and all 43 E06 tests passed. The worker restart test
+verified one PR and one readiness request after the server changed the draft
+state and withheld the response. The suite also covered a PR already ready
+for review, changed refs, lost ownership, HTTP and GraphQL failures, and
+passing CI on a PR returned to draft.
+
+All 153 E01–E08 tests passed, including live local Ollama. E08 verified
+one readiness request before approval across worker and server restarts
+and a simulated merge retry. Delivery used disposable Git repositories
+and mock GitHub. Live GitHub remains unverified. See
+[ADR 0026](docs/decisions/0026-pull-request-readiness.md).
+This follow-up is ready for review.
+
+#### PR #1 retargeted stacked PRs
+
+- [x] Discover PRs across all states by repository and source branch. Require one owned, open PR with the approved target and exact revisions for reuse.
+- [x] Block changed targets, conflicting ownership, closed or merged components, multiple matches, and incomplete pagination without creating a replacement.
+- [x] Recover a retargeted child after worker loss and reuse the original stack when its approved target is restored.
+
+All 15 focused E06 cases passed. The tests covered a missing local creation
+record, a worker killed during PR creation, a different parent pointing at
+the same commit, a conflict on a later page, and a retargeted final PR.
+
+Across E01–E08, 164 tests passed including 54 E06 tests, live local Ollama,
+and mock GitHub delivery. During concurrent Docker runs one E05 check timed
+out and another lacked passing evidence. All 15 E05 tests passed in isolation
+with the original limits and assertions. Live GitHub remains unverified.
+See [ADR 0027](docs/decisions/0027-pull-request-topology.md).
 This follow-up is ready for review.
 
 #### PR #1 canonical plan YAML and hash stability

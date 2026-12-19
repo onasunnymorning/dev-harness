@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { artifactSchema, bindingSchema } from "@dh/delivery";
 import type { ArtifactRef, Binding, Delivery } from "@dh/delivery";
 import { LocalStore } from "@dh/storage";
-import { publicText } from "./contracts.js";
+import { mergeStage, publicText } from "./contracts.js";
 import type { Accounting, Choice, ExecutionReport, Snapshot } from "./contracts.js";
 
 const prefix = (revision: number) => `e08-v${revision}-event-`;
@@ -219,7 +219,9 @@ export function renderReport(report: ExecutionReport): string {
     `- Estimated spend ${accounting.estimatedMicros} µUSD · reserved ${accounting.reservedMicros} µUSD · ceiling ${report.modelLimitCents} USD cents`,
     `- Unresolved paid calls ${accounting.unresolved}`, "",
     ...(report.reason ? [md(report.reason), ""] : []),
-    ...(report.options?.map((choice) => `- **${choice}** · ${options[choice]}`) ?? []),
+    ...(report.options?.map((choice) => `- **${choice}** · ${choice === "retry" && report.stage === mergeStage
+      ? "Recheck the approved integration and allow one more simulated merge submission within the remaining active time."
+      : options[choice]}`) ?? []),
     ...(report.decisions.map((decision) => `- Decision ${decision.choice} by ${md(decision.actor)} · \`${decision.evidence.sha256}\``)),
     "", `## Work item ${report.itemId}`, "",
     ...report.criteria.map((criterion) => `- ${criterion.id} · ${md(criterion.description)}`), "",
