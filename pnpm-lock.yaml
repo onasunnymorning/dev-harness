@@ -119,6 +119,9 @@ importers:
 
   packages/agents:
     dependencies:
+      '@dh/contracts':
+        specifier: workspace:*
+        version: link:../contracts
       '@dh/storage':
         specifier: workspace:*
         version: link:../storage
@@ -194,6 +197,9 @@ importers:
       '@dh/agents':
         specifier: workspace:*
         version: link:../agents
+      '@dh/contracts':
+        specifier: workspace:*
+        version: link:../contracts
       '@dh/planning':
         specifier: workspace:*
         version: link:../planning
@@ -209,6 +215,9 @@ importers:
       '@dh/agents':
         specifier: workspace:*
         version: link:../agents
+      '@dh/contracts':
+        specifier: workspace:*
+        version: link:../contracts
       '@dh/planning':
         specifier: workspace:*
         version: link:../planning
@@ -221,6 +230,9 @@ importers:
 
   packages/reporting:
     dependencies:
+      '@dh/contracts':
+        specifier: workspace:*
+        version: link:../contracts
       '@dh/delivery':
         specifier: workspace:*
         version: link:../delivery

@@ -8,5 +8,5 @@
     "./architect": "./dist/architect.js",
     "./docker": "./dist/docker.js"
   },
-  "dependencies": { "@dh/storage": "workspace:*", "zod": "4.6.7" }
+  "dependencies": { "@dh/contracts": "workspace:*", "@dh/storage": "workspace:*", "zod": "4.6.7" }
 }

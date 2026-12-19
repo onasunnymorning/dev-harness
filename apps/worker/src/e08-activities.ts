@@ -1,7 +1,8 @@
 import { ApplicationFailure, Context } from "@temporalio/activity";
 import { setTimeout as delay } from "node:timers/promises";
 import { readOnlyOpenCode } from "@dh/agents/architect";
-import { Planning } from "@dh/planning";
+import type { CodingAgent } from "@dh/agents";
+import { ExecutionApprovalError, Planning } from "@dh/planning";
 import { ModelLedger, RoutedCodingAgent } from "@dh/providers";
 import { qualityPipeline } from "@dh/quality/activities";
 import { bindingSchema, branchFor } from "@dh/delivery";
@@ -10,14 +11,22 @@ import { deliveryActivities } from "@dh/delivery/activities";
 import type { DisposableGit } from "@dh/delivery/git";
 import type { Attempt, Run } from "@dh/quality";
 import type { Proposal, Snapshot } from "@dh/reporting";
+import { publicText } from "@dh/reporting";
 import { publishReport } from "@dh/reporting/local";
-import { LocalStore } from "@dh/storage";
+import { CurrentPlanApprovalError, LocalStore } from "@dh/storage";
+import { policyFailureReasons } from "./e08-failures.js";
+import type { PolicyFailureType } from "./e08-failures.js";
 
 export const featureSource = "src/summary.mjs";
 type Options = {
   ollamaOrigin: string;
   hold?: "checkpoint" | "notification";
+  agent?: Pick<CodingAgent, "execute" | "recover">;
 };
+
+function policyFailure(type: PolicyFailureType): ApplicationFailure {
+  return ApplicationFailure.nonRetryable(policyFailureReasons[type], type);
+}
 
 async function heartbeat<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const context = Context.current();
@@ -25,6 +34,10 @@ async function heartbeat<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T>
   const timer = setInterval(() => context.heartbeat(), 250);
   try {
     return await fn(context.cancellationSignal);
+  } catch (error) {
+    if (error instanceof ExecutionApprovalError) throw policyFailure(`e08:${error.reason}`);
+    if (error instanceof CurrentPlanApprovalError) throw policyFailure("e08:approval-invalid");
+    throw error;
   } finally { clearInterval(timer); }
 }
 
@@ -36,11 +49,12 @@ export function executionActivities(home: string, git: DisposableGit, mockApi: s
   if (!baseFiles.has(featureSource)) throw new Error("E08 requires the disposable JSON Lines fixture");
 
   function assertScope(sha: string): void {
+    if (git.parents(sha).join() !== git.baseSha) throw policyFailure("e08:candidate-base");
     const files = git.snapshot(sha);
-    if (git.parents(sha).join() !== git.baseSha || files.length !== base.length
+    if (files.length !== base.length
       || !files.some(({ path }) => path === featureSource)
       || files.some(({ path, content }) => path !== featureSource && baseFiles.get(path) !== content)) {
-      throw new Error("Candidate changes a protected file or has an unexpected base");
+      throw policyFailure("e08:protected-file");
     }
   }
 
@@ -85,7 +99,7 @@ export function executionActivities(home: string, git: DisposableGit, mockApi: s
     const role = attempt ? "repair" : "implementer";
     const alias = policy.modelRouting?.roles[role]?.alias;
     if (!alias) throw new Error("Approved route is missing for the requested role");
-    const agent = new RoutedCodingAgent(home, { revision: run.revision, planHash: run.planHash, policyHash: run.policyHash }, {
+    const agent = options.agent ?? new RoutedCodingAgent(home, { revision: run.revision, planHash: run.planHash, policyHash: run.policyHash }, {
       ollama: { origin: options.ollamaOrigin },
     });
     if (remainingMs < 500) return { attempt, problem: "Active time budget exhausted" };
@@ -111,13 +125,15 @@ export function executionActivities(home: string, git: DisposableGit, mockApi: s
       attempt, ...(result.route && { model: result.route }), ...(result.requests !== undefined && { requests: result.requests }),
       usage: result.usage,
     };
-    if (result.status !== "succeeded" || !result.checkpoint) outcome.problem = result.summary;
-    else {
+    if (result.status !== "succeeded" || !result.checkpoint) {
+      selected().approved(run);
+      outcome.problem = publicText(result.summary);
+    } else {
       const recovered = await agent.recover(result.checkpoint);
       const source = recovered.find(({ path }) => path === featureSource);
       if (!source || recovered.length !== base.length
         || recovered.some(({ path, content }) => path !== featureSource && baseFiles.get(path) !== content)) {
-        throw new Error("Model checkpoint changes a protected file");
+        throw policyFailure("e08:protected-file");
       }
       if (!result.changedFiles.includes(featureSource) || source.content === baseFiles.get(featureSource)) {
         outcome.problem = "The model returned no eligible source change";

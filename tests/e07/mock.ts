@@ -10,6 +10,8 @@ type Body = {
   tools: { name?: string; function?: { name: string } }[];
 };
 const args = { path: "src/value.ts", content: replacement };
+export const modelCanary = "MODEL_DIAGNOSTIC_CANARY";
+const completion = `Fixture edit complete. GITHUB_TOKEN=${modelCanary}`;
 
 function chat(response: ServerResponse, body: Body, mode: Mode) {
   const tool = !body.messages.some(({ role }) => role === "tool");
@@ -18,7 +20,7 @@ function chat(response: ServerResponse, body: Body, mode: Mode) {
   event({ ...base, choices: [{ index: 0, delta: { role: "assistant" } }] });
   event({ ...base, choices: [{ index: 0, delta: tool ? { tool_calls: [{
     index: 0, id: "mock_write", type: "function", function: { name: "write", arguments: JSON.stringify(args) },
-  }] } : { content: "Fixture edit complete." } }] });
+  }] } : { content: completion } }] });
   event({ ...base, choices: [{ index: 0, delta: {}, finish_reason: tool ? "tool_calls" : "stop" }] });
   if (mode !== "unknown-usage") {
     event({ ...base, choices: [], usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 } });
@@ -39,7 +41,7 @@ function messages(response: ServerResponse, body: Body) {
   event("content_block_start", { index: 0, content_block: tool
     ? { type: "tool_use", id: "toolu_mock", name: "write", input: {} } : { type: "text", text: "" } });
   event("content_block_delta", { index: 0, delta: tool
-    ? { type: "input_json_delta", partial_json: JSON.stringify(args) } : { type: "text_delta", text: "Fixture edit complete." } });
+    ? { type: "input_json_delta", partial_json: JSON.stringify(args) } : { type: "text_delta", text: completion } });
   event("content_block_stop", { index: 0 });
   event("message_delta", { delta: { stop_reason: tool ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 7 } });
   event("message_stop");

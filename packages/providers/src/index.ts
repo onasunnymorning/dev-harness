@@ -4,6 +4,7 @@ import { isAbsolute } from "node:path";
 import type { AgentEvent, AgentRequest, AgentResult, Checkpoint, CodingAgent, SourceFile } from "@dh/agents";
 import { OpenCodeFixtureAgent, parseRoutedRequest } from "@dh/agents/opencode";
 import type { ModelRelay } from "@dh/agents/opencode";
+import { redactCredentials } from "@dh/contracts/redaction";
 import { modelRoles, Planning } from "@dh/planning";
 import type { ModelRoute, PublishedPlan } from "@dh/planning";
 import { LocalStore } from "@dh/storage";
@@ -216,7 +217,8 @@ export class RoutedCodingAgent implements CodingAgent {
             attempt.finish();
           }
           result = {
-            ...result, ...(attempt.problem && { summary: attempt.problem }),
+            ...result, summary: redactCredentials(attempt.problem ?? result.summary),
+            ...(result.text !== undefined && { text: redactCredentials(result.text) }),
             route: { id, provider: route.provider, model: route.model },
           };
           attempts.push(result);

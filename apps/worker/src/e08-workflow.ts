@@ -1,15 +1,17 @@
 import {
-  ActivityCancellationType, ApplicationFailure, CancellationScope, condition, defineQuery, defineSignal, defineUpdate,
-  isCancellation, proxyActivities, setHandler, workflowInfo,
+  ActivityCancellationType, ActivityFailure, ApplicationFailure, CancellationScope, condition, defineQuery, defineSignal, defineUpdate,
+  isCancellation, patched, proxyActivities, setHandler, workflowInfo,
 } from "@temporalio/workflow";
 import { assertDeliveryApproval, bindingSchema } from "@dh/delivery";
 import type { ArtifactRef, Binding, Delivery, MergeApproval } from "@dh/delivery";
 import type { Attempt } from "@dh/quality";
 import {
-  decisionUpdate, executionId, executionQuery, mergeUpdate, pauseSignal, publicText, resumeSignal, validateDecision,
+  decisionUpdate, executionId, executionQuery, legacyPublicText, mergeUpdate, pauseSignal, publicText, resumeSignal, validateDecision,
 } from "@dh/reporting";
 import type { Choice, Decision, ExecutionStatus, Phase, Proposal, Snapshot } from "@dh/reporting";
 import type { ExecutionActivities } from "./e08-activities.js";
+import { policyFailureReasons } from "./e08-failures.js";
+import type { PolicyFailureType } from "./e08-failures.js";
 
 const activities = proxyActivities<ExecutionActivities>({
   startToCloseTimeout: "220 seconds",
@@ -70,7 +72,7 @@ export async function ReportedFeatureWorkflow(input: Binding): Promise<Execution
   } });
 
   async function record(phase: Phase, reason?: string, options?: Choice[]): Promise<void> {
-    const summary = reason && publicText(reason);
+    const summary = reason && (patched("e08-credential-redaction") ? publicText(reason) : legacyPublicText(reason));
     const snapshot: Snapshot = {
       binding, phase, stage, at: new Date().toISOString(), activeMs, activeLimitMs: run.activeMs, modelLimitCents, repairLimit: run.maxRepairCycles,
       baseSha: run.baseSha, itemId: run.itemId, criteria: run.criteria, attempts, proposals, decisions, planApproval,
@@ -97,6 +99,10 @@ export async function ReportedFeatureWorkflow(input: Binding): Promise<Execution
     } catch (error) {
       if (isCancellation(error) && !CancellationScope.current().consideredCancelled) throw new ActiveTimeExhausted();
       if (isCancellation(error)) throw error;
+      const cause = error instanceof ActivityFailure ? error.cause : undefined;
+      if (cause instanceof ApplicationFailure && cause.nonRetryable && cause.type && Object.hasOwn(policyFailureReasons, cause.type)) {
+        throw new StageFailed(policyFailureReasons[cause.type as PolicyFailureType]);
+      }
       throw new StageFailed(`Could not verify ${name}. Any recorded checkpoint or operation receipt is retained.`);
     } finally {
       activeMs += Date.now() - started;

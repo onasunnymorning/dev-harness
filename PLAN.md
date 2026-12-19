@@ -256,6 +256,33 @@ used a disposable repository and mock GitHub API. See
 [ADR 0018](docs/decisions/0018-isolated-quality-verifier.md). This follow-up is
 ready for review.
 
+#### PR #1 E08 exception follow-up
+
+- [x] Stop Activity retries on protected-file violations, unexpected candidate ancestry, and invalidated approvals.
+- [x] Carry fixed policy failure reasons into status, reports, and the evidence-bound decision prompt.
+- [x] Verify bounded retries for unexpected failures and decision recovery after worker restart.
+
+All six fault acceptance tests and the full E01–E08 regression passed locally.
+The regression includes 81 tests, live Ollama, and mock GitHub delivery. The
+fault tests verified one-attempt policy stops, replan or cancel decisions,
+retained approval evidence, a single notification after restart, and generic
+public messages for unknown errors. See
+[ADR 0019](docs/decisions/0019-e08-policy-failure-reasons.md). This follow-up is
+ready for review.
+
+#### PR #1 credential redaction follow-up
+
+- [x] Share credential masking across check, review, model, delivery, and report diagnostics.
+- [x] Mask diagnostic text before publishing evidence and when displaying historical reports in the CLI.
+- [x] Preserve archived bytes and evidence hashes across publication retries, decision validation, and workflow replay.
+
+All 18 targeted tests and the full 94-test E01–E08 regression passed locally,
+including live Ollama and mock GitHub delivery. Verification covered synthetic
+credentials in assignments, JSON, bearer headers, and standalone token formats,
+an incomplete check log at the capture limit, and masked CLI views of archived
+reports. See [ADR 0020](docs/decisions/0020-redact-diagnostic-evidence.md).
+This follow-up is ready for review.
+
 ## 12. Acceptance tests
 | ID | Scenario | Expected result |
 |---|---|---|

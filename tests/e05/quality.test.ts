@@ -241,6 +241,43 @@ it("classifies failure, timeout, infrastructure, and cancellation and redacts lo
     .resolves.toMatchObject({ status: "infrastructure", exitCode: null });
   await expect(runGate(home, "c", gate(stall), AbortSignal.timeout(500))).rejects.toMatchObject({ name: "TimeoutError" });
 }, 35_000);
+
+it("masks check and review diagnostics before storing evidence", async () => {
+  const { home, fixture, request, activities } = await setup("redaction");
+  const run = await activities.load(request);
+  const sha = createCandidate(fixture, [
+    'process.stderr.write("GITHUB_TOKEN=CHECK_CANARY state=failed\\n");',
+    "process.exitCode = 1;",
+    "export const value = 0;",
+  ].join("\n"), "Failing candidate");
+  const [check] = await activities.checks(run, 0, sha, signal);
+  expect(check?.status).toBe("failed");
+  const checkRecord = artifact<{ observation: { log: string } }>(home, run.featureId, check!);
+  expect(checkRecord.observation.log).toContain("GITHUB_TOKEN=[redacted] state=failed");
+  expect(JSON.stringify(checkRecord)).not.toContain("CHECK_CANARY");
+
+  const fixed = createCandidate(fixture, valueSource(3), "Passing candidate");
+  const checks = await activities.checks(run, 1, fixed, signal);
+  const prior: Finding = {
+    id: "F-CREDENTIAL-FIXTURE", reviewedSha: sha, criterionId: "AC-01", severity: "blocking", summary: "client_secret=PRIOR_CANARY",
+  };
+  const reviewActivities = qualityActivities(home, fixture, {
+    reviewer: { async review() { return {
+      reviewedSha: fixed,
+      findings: [{ ...prior, id: "F-ADVISORY", reviewedSha: fixed, severity: "advisory", summary: '{"apiKey":"REVIEW_CANARY"}' }],
+      resolutions: [{ id: prior.id, reviewedSha: fixed, checkId: standard.id, note: "Bearer RESOLUTION_CANARY" }],
+    }; } },
+  });
+  const review = await reviewActivities.review(run, 1, fixed, checks, [prior], signal);
+  expect(await reviewActivities.review(run, 1, fixed, checks, [prior], signal)).toEqual(review);
+  const record = artifact(home, run.featureId, review);
+  expect(record).toMatchObject({
+    prior: [{ summary: "client_secret=[redacted]" }],
+    review: { findings: [{ summary: '{"apiKey":"[redacted]"}' }], resolutions: [{ note: "Bearer [redacted]" }] },
+  });
+  expect(JSON.stringify(record)).not.toContain("_CANARY");
+}, 25_000);
+
 it.each([
   ["correct", "export const value = 2;", "passed"],
   ["incorrect", "export const value = 0;", "failed"],

@@ -2,5 +2,5 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": { "composite": true, "rootDir": "src", "outDir": "dist" },
   "include": ["src"],
-  "references": [{ "path": "../agents" }, { "path": "../planning" }, { "path": "../storage" }]
+  "references": [{ "path": "../agents" }, { "path": "../contracts" }, { "path": "../planning" }, { "path": "../storage" }]
 }

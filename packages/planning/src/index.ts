@@ -35,6 +35,18 @@ export type { PlanningPolicy } from "./policy.js";
 export { modelRoles, modelRoutingSchema } from "./models.js";
 export type { ModelRoute, ModelRouting } from "./models.js";
 
+const approvalErrors = {
+  "approval-invalid": "Execution requires the exact current approved plan and policy",
+  "policy-changed": "Trusted policy changed since approval",
+  "base-changed": "Repository base changed since approval",
+} as const;
+
+export class ExecutionApprovalError extends Error {
+  constructor(readonly reason: keyof typeof approvalErrors) {
+    super(approvalErrors[reason]);
+  }
+}
+
 const operationSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/);
 const safeText = z.string().trim().min(1).max(8_000)
   .refine((value) => !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/u.test(value), "Unexpected control character");
@@ -231,13 +243,13 @@ export class Planning {
     const preview = this.show(id, expected.revision);
     const { plan, approval } = preview;
     if (!approval || preview.superseded || preview.planHash !== expected.planHash || preview.policyHash !== expected.policyHash) {
-      throw new Error("Execution requires the exact current approved plan and policy");
+      throw new ExecutionApprovalError("approval-invalid");
     }
     const current = readPolicy(this.home);
-    if (current.hash !== preview.policyHash) throw new Error("Trusted policy changed since approval");
+    if (current.hash !== preview.policyHash) throw new ExecutionApprovalError("policy-changed");
     const { repository } = this.registered(id);
     if (readBase(repository.path, plan.repository.baseBranch).baseSha !== plan.repository.baseSha) {
-      throw new Error("Repository base changed since approval");
+      throw new ExecutionApprovalError("base-changed");
     }
     assertPolicy(plan, current.policy);
     return { plan, policy: current.policy };

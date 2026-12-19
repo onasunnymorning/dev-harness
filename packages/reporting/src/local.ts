@@ -139,6 +139,26 @@ function verify(store: LocalStore, snapshot: Snapshot): Pick<ExecutionReport, "c
   return { coverage, integrationChecks };
 }
 
+function redactDiagnostics<T extends Snapshot>(snapshot: T): T {
+  return {
+    ...snapshot,
+    stage: publicText(snapshot.stage),
+    ...(snapshot.reason !== undefined && { reason: publicText(snapshot.reason) }),
+    criteria: snapshot.criteria.map(({ id, description }) => ({ id, description: publicText(description) })),
+    proposals: snapshot.proposals.map((proposal) => ({
+      ...proposal, ...(proposal.problem !== undefined && { problem: publicText(proposal.problem) }),
+    })),
+    attempts: snapshot.attempts.map((attempt) => ({
+      ...attempt,
+      ...(attempt.review && { review: {
+        ...attempt.review,
+        unresolved: attempt.review.unresolved.map((finding) => ({ ...finding, summary: publicText(finding.summary) })),
+        advisories: attempt.review.advisories.map((finding) => ({ ...finding, summary: publicText(finding.summary) })),
+      } }),
+    })),
+  };
+}
+
 export function publishReport(
   store: LocalStore, generation: number, snapshot: Snapshot, readAccounting: () => Accounting,
 ): ArtifactRef {
@@ -160,26 +180,13 @@ export function publishReport(
     : snapshot.phase === "BLOCKED" && snapshot.options?.length ? "decision"
     : snapshot.phase === "COMPLETED" ? "completed" : undefined;
   const report: ExecutionReport = found ? JSON.parse(found.content.toString("utf8")) as ExecutionReport : {
-    ...verified, ...projection, generation, operationHash, accounting: readAccounting(),
-    ...(snapshot.reason && { reason: publicText(snapshot.reason) }),
-    ...(snapshot.mergeApproval && { mergeApproval: { ...snapshot.mergeApproval, actor: publicText(snapshot.mergeApproval.actor) } }),
-    criteria: snapshot.criteria.map(({ id, description }) => ({ id, description: publicText(description) })),
-    proposals: snapshot.proposals.map((proposal) => ({
-      ...proposal, ...(proposal.problem && { problem: publicText(proposal.problem) }),
-    })),
-    attempts: snapshot.attempts.map((attempt) => ({
-      ...attempt,
-      ...(attempt.review && { review: {
-        ...attempt.review,
-        unresolved: attempt.review.unresolved.map((finding) => ({ ...finding, summary: publicText(finding.summary) })),
-        advisories: attempt.review.advisories.map((finding) => ({ ...finding, summary: publicText(finding.summary) })),
-      } }),
-    })),
+    ...redactDiagnostics(verified), ...projection, generation, operationHash, accounting: readAccounting(),
     ...(kind && { notification: { id: `${featureId}/${stem}/${kind}`, kind } }),
   };
   if (report.operationHash !== operationHash) throw new Error("Report operation already has different evidence");
-  const saved = store.putArtifact(featureId, name, Buffer.from(serialize(report)));
-  store.putArtifact(featureId, stem + ".md", Buffer.from(renderReport(report)));
+  const saved = found?.artifact ?? store.putArtifact(featureId, name, Buffer.from(serialize(report)));
+  const markdown = stem + ".md";
+  if (!store.getArtifact(featureId, markdown)) store.putArtifact(featureId, markdown, Buffer.from(renderReport(report)));
   return { artifact: saved.name, sha256: saved.sha256 };
 }
 
@@ -191,7 +198,7 @@ export function listReports(store: LocalStore, featureId: string, revision: numb
       if (report.binding.featureId !== featureId || report.binding.revision !== revision) {
         throw new Error("Report index and execution binding disagree");
       }
-      return { ref: { artifact: name, sha256 }, report };
+      return { ref: { artifact: name, sha256 }, report: redactDiagnostics(report) };
     });
 }
 

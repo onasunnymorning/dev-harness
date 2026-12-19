@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { redactCredentials } from "@dh/contracts/redaction";
 import { LocalStore } from "@dh/storage";
 import { DockerFixture } from "./docker.js";
 import { z } from "zod";
@@ -200,7 +201,7 @@ export class OpenCodeFixtureAgent implements CodingAgent {
           throw new ProtocolFailure("Fixture output failed the independent source check");
         }
         result = { status: "succeeded", summary: relay ? "Isolated model attempt completed" : "Offline fixture source check passed",
-          changedFiles, usage: usage(), ...metadata(), evidence, ...(relay && { text: protocol.text }) };
+          changedFiles, usage: usage(), ...metadata(), evidence, ...(relay && { text: redactCredentials(protocol.text) }) };
       } catch (error) {
         const status = cancellation.aborted ? "cancelled" : "failed";
         const summary = cancellation.aborted ? "Agent attempt cancelled"

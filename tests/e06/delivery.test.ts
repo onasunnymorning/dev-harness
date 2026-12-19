@@ -10,7 +10,7 @@ import { Client, Connection } from "@temporalio/client";
 import { branchFor, deliveryApprovalUpdate, deliveryStatusQuery } from "@dh/delivery";
 import type { ArtifactRef, Delivery, DeliveryRequest, DeliveryStatus, MergeApproval } from "@dh/delivery";
 import { deliveryActivities } from "@dh/delivery/activities";
-import { DisposableGit } from "@dh/delivery/git";
+import { DisposableGit, IntegrationConflict } from "@dh/delivery/git";
 import { GitHubFixturePullRequests } from "@dh/delivery/github";
 import { Planning } from "@dh/planning";
 import type { Draft } from "@dh/planning";
@@ -402,6 +402,23 @@ it("rechecks protected files on the integrated snapshot before final publication
   });
   expect(git.branch(branchFor(request, "integration"))).toBeUndefined();
   expect(api.behavior.createCalls).toBe(0);
+}, 15_000);
+
+it("redacts delivery failure and conflict diagnostics before archiving them", async () => {
+  const failed = await setup("masked-failure");
+  failed.git.integrate = () => { throw new Error('Transport failed {"apiKey":"DELIVERY_CANARY"}'); };
+  const stopped = await failed.activities.deliver(failed.request, signal);
+  expect(stopped).toMatchObject({ phase: "BLOCKED", reason: 'Transport failed {"apiKey":"[redacted]"}' });
+  expect(JSON.stringify(artifact(failed.home, failed.request.featureId, stopped.report))).not.toContain("DELIVERY_CANARY");
+
+  const conflict = await setup("masked-conflict");
+  conflict.git.integrate = (left, right) => { throw new IntegrationConflict(left, right, "Conflict output CLIENT_SECRET=CONFLICT_CANARY next=ok"); };
+  const rejected = await conflict.activities.deliver(conflict.request, signal);
+  expect(rejected).toMatchObject({ phase: "BLOCKED" });
+  const report = artifact(conflict.home, conflict.request.featureId, rejected.report);
+  expect(report).toMatchObject({ retained: { conflict: { details: "Conflict output CLIENT_SECRET=[redacted] next=ok" } } });
+  expect(JSON.stringify(report)).not.toContain("CONFLICT_CANARY");
+  expect(conflict.api.behavior.createCalls).toBe(0);
 }, 15_000);
 
 it.each(["legacy verifier", "wrong check bundle", "wrong integration SHA"])("blocks pending merge evidence from %s", async (caseName) => {

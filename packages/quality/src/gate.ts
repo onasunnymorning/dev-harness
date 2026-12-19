@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { DockerFixture } from "@dh/agents/docker";
 import { workspaceIdentity } from "@dh/agents/opencode";
 import type { SourceFile } from "@dh/agents";
+import { redactCredentials } from "@dh/contracts/redaction";
 import { checkExecutionSchema } from "@dh/planning";
 import { z } from "zod";
 import { checkStatus } from "./contracts.js";
@@ -28,11 +29,6 @@ const observationSchema = logSchema.extend({
 }).strict().refine(({ status, exitCode }) => status === "passed" ? exitCode === 0 : status === "failed" ? !!exitCode : exitCode === null);
 export type Observation = z.infer<typeof observationSchema>;
 type Verification = z.infer<typeof verificationSchema>;
-
-function redact(log: string): string {
-  return log.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/gu, "")
-    .replace(/\b(Bearer\s+|(?:token|password|api[-_]?key)\s*[:=]\s*)\S+/gi, "$1[redacted]");
-}
 
 export function prepareGate(definition: CheckDefinition, base: SourceFile[], files: SourceFile[]) {
   const { id, ...options } = definition;
@@ -121,7 +117,7 @@ export async function runGate(
         return unavailable("infrastructure");
       }
       const completeLog = verdict.truncated ? verdict.log.slice(0, verdict.log.lastIndexOf("\n") + 1) : verdict.log;
-      const log = redact(completeLog);
+      const log = redactCredentials(completeLog);
       return {
         status: verdict.passed ? "passed" : "failed", exitCode,
         log: log.slice(0, 8192), truncated: verdict.truncated || log.length > 8192, verification,

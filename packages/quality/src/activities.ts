@@ -2,7 +2,7 @@ import { OpenCodeFixtureAgent } from "@dh/agents/opencode";
 import type { SourceFile } from "@dh/agents";
 import { Planning } from "@dh/planning";
 import { LocalStore } from "@dh/storage";
-import { mapEvidence, runRequestSchema, validateReview } from "./contracts.js";
+import { mapEvidence, redactFindings, runRequestSchema, validateReview } from "./contracts.js";
 import type {
   ArtifactRef, Attempt, CheckDefinition, CheckResult, Finding, QualityResult, Review, ReviewResult, Run, RunRequest,
 } from "./contracts.js";
@@ -141,18 +141,19 @@ export function qualityPipeline(home: string, workspace: QualityWorkspace, revie
       run: Run, number: number, sha: string, checks: CheckResult[], prior: Finding[], signal: AbortSignal,
     ): Promise<ReviewResult> {
       const diff = workspace.diff(sha);
+      const safePrior = redactFindings(prior);
       const name = `${resultPrefix(run, number)}-review.json`;
       const found = read<ReviewRecord>(run, name);
       if (found) {
-        if (!same(found.value.binding, bind(run, sha)) || !same(found.value.prior, prior)
+        if (!same(found.value.binding, bind(run, sha)) || !same(redactFindings(found.value.prior), safePrior)
           || !same(found.value.checks, checks)) throw new Error("Cached review does not match the candidate and evidence");
         return reviewResult(found.ref, found.value);
       }
       const raw = await reviewer.review({
-        operationId: `${run.featureId}/${resultPrefix(run, number)}`, run, sha, diff, prior, checks,
+        operationId: `${run.featureId}/${resultPrefix(run, number)}`, run, sha, diff, prior: safePrior, checks,
       }, signal);
-      const decision = validateReview(run, sha, raw, checks, prior);
-      const record = { binding: bind(run, sha), prior, checks, ...decision };
+      const decision = validateReview(run, sha, raw, checks, safePrior);
+      const record = { binding: bind(run, sha), prior: safePrior, checks, ...decision };
       const ref = save(run, name, record);
       return reviewResult(ref, record);
     },
@@ -190,8 +191,17 @@ export function qualityPipeline(home: string, workspace: QualityWorkspace, revie
           plannerFor(store).approvedForExecution(run.featureId, run);
           signal.throwIfAborted();
           workspace.publish(run, sha);
-          const artifact = store.putArtifact(run.featureId, `${runPrefix(run)}-acceptance.json`,
-            Buffer.from(JSON.stringify({ binding: bind(run, sha), criteria: refs, advisories: verified.advisories }) + "\n"));
+          const name = `${runPrefix(run)}-acceptance.json`;
+          const expected = { binding: bind(run, sha), criteria: refs, advisories: verified.advisories };
+          const existing = store.getArtifact(run.featureId, name);
+          if (existing) {
+            const record = JSON.parse(existing.content.toString()) as typeof expected;
+            if (!same({ ...record, advisories: redactFindings(record.advisories) }, expected)) {
+              throw new Error("Existing acceptance does not match the candidate and evidence");
+            }
+            return { artifact: existing.artifact.name, sha256: existing.artifact.sha256 };
+          }
+          const artifact = store.putArtifact(run.featureId, name, Buffer.from(JSON.stringify(expected) + "\n"));
           return { artifact: artifact.name, sha256: artifact.sha256 };
         });
       } finally { store.close(); }

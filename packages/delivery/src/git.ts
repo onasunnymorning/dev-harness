@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { redactCredentials } from "@dh/contracts/redaction";
 import { branchName, oid } from "./contracts.js";
 
 type File = { path: string; content: string };
@@ -133,7 +134,7 @@ export class DisposableGit {
     } catch (error) {
       const result = error as { status?: number; stdout?: string };
       if (result.status === 1) throw new IntegrationConflict(left, right,
-        String(result.stdout ?? "").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/gu, "").slice(0, 8192));
+        redactCredentials(String(result.stdout ?? "")).slice(0, 8192));
       throw error;
     }
     return this.commit(tree, [left, right], operation);

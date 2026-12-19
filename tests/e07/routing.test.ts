@@ -8,7 +8,8 @@ import { expect, it } from "vitest";
 import { modelRoutingSchema } from "@dh/planning";
 import { ModelLedger, validateCall } from "@dh/providers";
 import { anthropic, ollama, openai, restored, scenario, temporalFixture } from "./fixture.js";
-import { mock } from "./mock.js";
+import { mock, modelCanary } from "./mock.js";
+import { LocalStore } from "@dh/storage";
 
 const signal = new AbortController().signal;
 const quiet = () => {};
@@ -26,6 +27,13 @@ it.each([openai, anthropic])("runs the same Temporal workflow against the $provi
     expect(result.usage).toEqual({ kind: "reported", inputTokens: 22, outputTokens: 14 });
     expect(result.changedFiles).toEqual(["src/value.ts"]);
     expect(await test.agent({}).recover(result.checkpoint!)).toEqual(restored);
+    expect(result.text).toContain("GITHUB_TOKEN=[redacted]");
+    const store = new LocalStore(test.home);
+    try {
+      for (const entry of store.listArtifacts(test.request.featureId, "e07-")) {
+        expect(store.getArtifact(test.request.featureId, entry.name)?.content.toString()).not.toContain(modelCanary);
+      }
+    } finally { store.close(); }
     expect(api.calls).toHaveLength(2);
     for (const call of api.calls) {
       expect(call.raw).not.toContain(api.endpoint.mockKey);

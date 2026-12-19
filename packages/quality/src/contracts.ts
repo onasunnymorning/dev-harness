@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { redactCredentials } from "@dh/contracts/redaction";
 import type { checkExecutionSchema } from "@dh/planning";
 
 export const revisionHash = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
@@ -44,8 +45,20 @@ export type QualityResult = {
 };
 export type CriterionEvidence = { criterionId: string; checks: ArtifactRef[]; review: ArtifactRef };
 
+function diagnosticNote(text: string): string {
+  return redactCredentials(text).slice(0, 512).trim() || "[redacted]";
+}
+
+export function redactFindings(findings: Finding[]): Finding[] {
+  return findings.map((finding) => ({ ...finding, summary: diagnosticNote(finding.summary) }));
+}
+
 export function validateReview(run: Run, sha: string, input: unknown, checks: CheckResult[], prior: Finding[]) {
-  const review = reviewSchema.parse(input);
+  const parsed = reviewSchema.parse(input);
+  const review = {
+    ...parsed, findings: redactFindings(parsed.findings),
+    resolutions: parsed.resolutions.map((resolution) => ({ ...resolution, note: diagnosticNote(resolution.note) })),
+  };
   if (review.reviewedSha !== sha) throw new Error("Review was produced for a different revision");
   const history = new Map(prior.map((finding) => [finding.id, finding]));
   const open = new Map(history);

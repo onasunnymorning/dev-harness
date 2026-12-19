@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { redactCredentials } from "@dh/contracts/redaction";
 import { Planning, parsePlanningPolicy } from "@dh/planning";
 import type { PlanningPolicy } from "@dh/planning";
 import { prepareGate, runGate, verifyObservation } from "@dh/quality/gate";
@@ -32,6 +33,15 @@ type Report = {
 };
 type Stopped = Extract<DeliveryStatus, { phase: "BLOCKED" }>;
 type Finished = Extract<DeliveryStatus, { phase: "COMPLETED" }>;
+type Retained = Record<string, unknown> & { conflict?: { left: string; right: string; details: string } };
+
+function redactBlocked<T extends { reason: string; retained: Retained }>(record: T): T {
+  const { conflict } = record.retained;
+  return {
+    ...record, reason: redactCredentials(record.reason),
+    ...(conflict && { retained: { ...record.retained, conflict: { ...conflict, details: redactCredentials(conflict.details) } } }),
+  };
+}
 
 function same(a: unknown, b: unknown): boolean { return JSON.stringify(a) === JSON.stringify(b); }
 function bindingOf({ featureId, revision, planHash, policyHash }: Binding): Binding {
@@ -116,8 +126,9 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
       await delay(60_000, undefined, { signal });
     }
   }
-  function blocked(binding: Binding, stage: "delivery" | "merge", reason: string, retained: unknown): Stopped {
-    return { phase: "BLOCKED", reason, report: save(binding, `blocked-${stage}`, { binding, stage, reason, retained }) };
+  function blocked(binding: Binding, stage: "delivery" | "merge", reason: string, retained: Retained): Stopped {
+    const record = redactBlocked({ binding, stage, reason, retained });
+    return { phase: "BLOCKED", reason: record.reason, report: save(binding, `blocked-${stage}`, record) };
   }
 
   return {

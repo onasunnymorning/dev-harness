@@ -16,6 +16,8 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+export class CurrentPlanApprovalError extends Error {}
+
 type Artifact = {
   featureId: string;
   name: string;
@@ -282,14 +284,14 @@ export class LocalStore {
   private assertCurrentPublishedPlan(featureId: string, expected: PublishedPlan): void {
     const selected = this.getPublishedPlan(featureId);
     if (selected?.revision !== expected.revision || selected.planHash !== expected.planHash
-      || selected.policyHash !== expected.policyHash) throw new Error("Plan preview is stale. Review the current revision.");
+      || selected.policyHash !== expected.policyHash) throw new CurrentPlanApprovalError("Plan preview is stale. Review the current revision.");
   }
 
   withCurrentApproval<T>(featureId: string, expected: PublishedPlan, action: () => T): T {
     return this.writeTransaction(() => {
       this.assertCurrentPublishedPlan(featureId, expected);
       if (!this.getArtifact(featureId, `plan-v${expected.revision}-approval.json`)) {
-        throw new Error("Current plan has no approval");
+        throw new CurrentPlanApprovalError("Current plan has no approval");
       }
       return action();
     });

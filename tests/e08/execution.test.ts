@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,6 +24,44 @@ const zero = {
 function originRequired() {
   if (!process.env.DH_OLLAMA_ORIGIN) throw new Error("Set DH_OLLAMA_ORIGIN to the cloud-disabled local Ollama server");
 }
+
+it("masks archived reports in CLI views and reuses their original evidence on publication retry", async () => {
+  const test = await fixture();
+  const runtime = await temporal();
+  try {
+    const { store, binding, git } = test;
+    const planApproval = store.getArtifact(binding.featureId, "plan-v1-approval.json")!.artifact;
+    const reason = 'client_secret="LEGACY_REASON_CANARY"';
+    const snapshot: Snapshot = {
+      binding, phase: "BLOCKED", stage: "implementation", at: "2026-12-16T00:00:00.000Z",
+      activeMs: 4, activeLimitMs: 60_000, modelLimitCents: 0, repairLimit: 0,
+      baseSha: git.baseSha, itemId: "WI-01", attempts: [], decisions: [], proposals: [],
+      criteria: [{ id: "AC-01", description: 'Verify {"apiKey":"LEGACY_CRITERION_CANARY"}' }],
+      reason, options: ["replan", "cancel"], planApproval: { artifact: planApproval.name, sha256: planApproval.sha256 },
+    };
+    const prefix = "e08-v1-event-000001";
+    const operationHash = createHash("sha256").update(JSON.stringify(snapshot, null, 2) + "\n").digest("hex");
+    const legacy = Buffer.from(JSON.stringify({
+      ...snapshot, generation: 1, operationHash, accounting: zero, coverage: [], integrationChecks: [],
+      notification: { id: `${binding.featureId}/${prefix}/decision`, kind: "decision" },
+    }));
+    const original = store.putArtifact(binding.featureId, prefix + ".json", legacy);
+    const markdown = Buffer.from(reason + "\n");
+    const originalMarkdown = store.putArtifact(binding.featureId, prefix + ".md", markdown);
+    const ref = { artifact: original.name, sha256: original.sha256 };
+    expect(publishReport(store, 1, snapshot, () => { throw new Error("Use the archived accounting"); })).toEqual(ref);
+    for (const [command, ...args] of [["report"], ["report", "--format", "json"], ["logs"]] as const) {
+      const { stdout } = await runtime.cli(test, command, binding.featureId, ...args);
+      expect(stdout).not.toContain("_CANARY");
+      expect(stdout).toContain("redacted");
+    }
+    expect(store.getArtifact(binding.featureId, original.name)).toEqual({ artifact: original, content: legacy });
+    expect(store.getArtifact(binding.featureId, originalMarkdown.name)).toEqual({ artifact: originalMarkdown, content: markdown });
+    expect(validateDecision({ binding, phase: "BLOCKED", options: snapshot.options!, report: ref }, {
+      binding, evidence: ref, choice: "replan", actor: "test",
+    }).evidence).toEqual(ref);
+  } finally { try { await runtime.close(); } finally { await test.close(); } }
+}, 25_000);
 
 it("delivers a real local CLI improvement and recovers checkpoints, PRs and notifications across restarts", async () => {
   originRequired();

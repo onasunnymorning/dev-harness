@@ -6,7 +6,7 @@ import { bindingSchema, digest } from "@dh/delivery";
 import type { Binding, MergeApproval } from "@dh/delivery";
 import { Planning } from "@dh/planning";
 import {
-  decisionSchema, decisionUpdate, executionId, executionQuery, mergeUpdate, pauseSignal, resumeSignal,
+  decisionSchema, decisionUpdate, executionId, executionQuery, mergeUpdate, pauseSignal, publicText, resumeSignal,
 } from "@dh/reporting";
 import type { ExecutionStatus } from "@dh/reporting";
 import { listReports, renderReport } from "@dh/reporting/local";
@@ -82,7 +82,7 @@ export function registerExecution(program: Command): void {
       });
       const inbox = withStore((store) => listReports(store, id, request.revision).flatMap(({ ref, report }) =>
         report.notification ? [{ ...report.notification, evidence: ref }] : []));
-      console.log(JSON.stringify({ ...status, temporalState, inbox }));
+      console.log(JSON.stringify({ ...status, ...(status.reason !== undefined && { reason: publicText(status.reason) }), temporalState, inbox }));
     });
 
   command("logs", "Read execution events and notifications")

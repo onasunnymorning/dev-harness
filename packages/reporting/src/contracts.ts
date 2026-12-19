@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { redactCredentials } from "@dh/contracts/redaction";
 import { artifactSchema, bindingSchema } from "@dh/delivery";
 import type { ArtifactRef, Binding, Delivery, MergeApproval } from "@dh/delivery";
 import type { Attempt, Run } from "@dh/quality";
@@ -68,9 +69,14 @@ export type ExecutionReport = Snapshot & {
   notification?: { id: string; kind: "approval" | "decision" | "completed" };
 };
 
-export function publicText(value: string): string {
+// Preserve report inputs while replaying histories recorded before credential redaction was expanded.
+export function legacyPublicText(value: string): string {
   return value.replace(/\b(Bearer\s+|(?:token|password|secret|api[-_]?key)\s*[:=]\s*)\S+/gi, "$1[redacted]")
     .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/gu, " ").slice(0, 1_000);
+}
+
+export function publicText(value: string): string {
+  return redactCredentials(value).replace(/[\t\n]/gu, " ").slice(0, 1_000);
 }
 export type ExecutionStatus = {
   phase: Phase;

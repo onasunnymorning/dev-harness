@@ -167,6 +167,7 @@ export async function temporal() {
   const workers: ReturnType<typeof launch>[] = [];
   const client = () => new Client({ connection });
   return {
+    address,
     async restart() {
       await connection.close();
       await server.stop();
