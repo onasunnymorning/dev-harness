@@ -1,0 +1,41 @@
+acceptanceCriteria:
+  - description: Fixture exists
+    id: AC-01
+  - description: Fixture can be read
+    id: AC-02
+approvalRequirements:
+  merge: true
+  plan: true
+budget:
+  maxActiveMinutes: 15
+  maxModelSpendUsdCents: 0
+  maxRepairCycles: 1
+delivery:
+  integrationMode: atomic
+  strategy: stacked
+featureId: FEAT-001
+nonGoals: []
+objective: "Add a fixture\nwith two steps"
+repository:
+  baseBranch: main
+  baseSha: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  id: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+revision: 1
+risks: []
+schemaVersion: 1
+scope:
+  - Fixture only
+testStrategy:
+  - Read the fixture
+workItems:
+  - criteria:
+      - AC-01
+    dependsOn: []
+    id: WI-01
+    title: Create fixture
+  - criteria:
+      - AC-02
+    dependsOn:
+      - WI-01
+    id: WI-02
+    title: Check fixture

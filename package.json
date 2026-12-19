@@ -1,0 +1,52 @@
+{
+  "name": "dev-harness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.30.3",
+  "engines": {
+    "node": "24.24.0",
+    "pnpm": "10.30.3"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b && tsc -p tsconfig.tests.json",
+    "test": "pnpm build && vitest run tests/unit tests/integration",
+    "test:temporal": "vitest run tests/recovery",
+    "test:e02": "pnpm build && vitest run tests/e02",
+    "test:e03": "pnpm build && vitest run tests/e03",
+    "test:e04": "pnpm build && vitest run tests/e04",
+    "test:e05": "pnpm build && vitest run tests/e05",
+    "test:e06": "pnpm build && vitest run tests/e06",
+    "test:e07": "pnpm build && vitest run tests/e07",
+    "test:e07:live": "pnpm build && vitest run tests/live/ollama.test.ts",
+    "test:e08": "pnpm build && vitest run tests/e08",
+    "e06:worker": "node apps/worker/dist/e06.js",
+    "e07:worker": "node apps/worker/dist/e07.js",
+    "e08:worker": "node apps/worker/dist/e08.js",
+    "e05:worker": "node apps/worker/dist/e05.js",
+    "e03:image": "docker build --platform linux/arm64 --tag dev-harness-e03:opencode-2.5.1 docker/e03",
+    "e03:worker": "node apps/worker/dist/e03.js",
+    "e02:worker": "node apps/worker/dist/main.js",
+    "e02:demo": "node apps/worker/dist/demo.js",
+    "dh": "node apps/cli/dist/main.js",
+    "temporal:dev": "sh scripts/temporal-dev.sh"
+  },
+  "devDependencies": {
+    "@dh/agents": "workspace:*",
+    "@dh/contracts": "workspace:*",
+    "@dh/planning": "workspace:*",
+    "@dh/providers": "workspace:*",
+    "@dh/reporting": "workspace:*",
+    "@dh/quality": "workspace:*",
+    "@dh/delivery": "workspace:*",
+    "@dh/storage": "workspace:*",
+    "@dh/orchestration": "workspace:*",
+    "@temporalio/client": "1.28.0",
+    "@temporalio/worker": "1.28.0",
+    "@types/node": "24.19.5",
+    "typescript": "6.0.3",
+    "vitest": "5.1.2",
+    "yaml": "2.9.1"
+  }
+}

@@ -1,0 +1,7 @@
+packages:
+  - apps/*
+  - packages/*
+
+engineStrict: true
+ignoreScripts: true
+storeDir: .pnpm-store

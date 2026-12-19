@@ -1,0 +1,13 @@
+{
+  "model": "fixture/coder",
+  "update": "disable",
+  "providers": {
+    "fixture": {
+      "name": "Offline architect fixture",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:12841/v1" },
+      "models": { "coder": { "name": "Fixture architect" } }
+    }
+  },
+  "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }]
+}
