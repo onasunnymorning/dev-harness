@@ -1,7 +1,7 @@
 import { request as httpRequest } from "node:http";
 import { z } from "zod";
 import type { ModelRoute } from "@dh/planning";
-import type { Tokens } from "./ledger.js";
+import type { RejectionProof, Tokens } from "./ledger.js";
 
 const maxReply = 192 * 1024;
 const jsonObject = z.record(z.string(), z.json());
@@ -60,6 +60,13 @@ const call = z.strictObject({ id: z.int().positive(), path: z.string(), body: z.
 export type Endpoint = { origin: string; mockKey?: string };
 export type Endpoints = Partial<Record<ModelRoute["provider"], Endpoint>>;
 type Reply = { status: number; contentType: string; body: string };
+type ModelResponse = { kind: "reply"; reply: Reply } | { kind: "rejected"; proof: RejectionProof };
+
+class RequestNotSent extends Error {
+  constructor(readonly proof: { kind: "connection-refused" } | { kind: "cancelled-before-dispatch" }) {
+    super("Model transport did not establish a connection");
+  }
+}
 
 function loopback(origin: string): URL {
   if (!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(origin)) throw new Error("Model endpoint must be explicit HTTP loopback");
@@ -73,11 +80,14 @@ async function send(
   body?: string, headers: Record<string, string> = {},
 ): Promise<Reply> {
   const url = loopback(endpoint.origin);
+  if (signal.aborted) throw new RequestNotSent({ kind: "cancelled-before-dispatch" });
   return new Promise((resolve, reject) => {
+    let connecting = false;
     const request = httpRequest(url, {
       path, method, signal, agent: false,
       headers: { ...headers, ...(body && { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }) },
     }, (response) => {
+      connecting = false;
       const chunks: Buffer[] = [];
       let size = 0;
       response.on("error", reject);
@@ -92,7 +102,14 @@ async function send(
         body: Buffer.concat(chunks).toString("utf8"),
       }));
     });
-    request.on("error", reject);
+    request.once("socket", (socket) => {
+      connecting = socket.connecting;
+      socket.once("connect", () => { connecting = false; });
+    });
+    request.on("error", (error: NodeJS.ErrnoException) => {
+      // An explicitly refused fresh loopback TCP connection cannot have transmitted this request.
+      reject(connecting && error.code === "ECONNREFUSED" ? new RequestNotSent({ kind: "connection-refused" }) : error);
+    });
     request.end(body);
   });
 }
@@ -150,14 +167,32 @@ export function validateCall(value: unknown, route: ModelRoute, expected: number
   return { id, path, payload: { ...chat, ...capped, stream_options: { include_usage: true } } };
 }
 
-export function modelResponse(endpoint: Endpoint, route: ModelRoute, path: string, payload: unknown, signal: AbortSignal) {
+const mockRejection = z.strictObject({ outcome: z.literal("non-billable-rejection"), callId: z.string().regex(/^[a-f0-9]{64}$/) });
+
+export async function modelResponse(endpoint: Endpoint, route: ModelRoute, path: string, payload: unknown, signal: AbortSignal, callId: string): Promise<ModelResponse> {
   const headers: Record<string, string> = {};
   if (route.provider === "openai") headers.authorization = `Bearer ${endpoint.mockKey}`;
   if (route.provider === "anthropic") {
     headers["x-api-key"] = endpoint.mockKey ?? "";
     headers["anthropic-version"] = "2023-06-01";
   }
-  return send(endpoint, path, "POST", signal, JSON.stringify(payload), headers);
+  if (route.provider !== "ollama") headers["x-dh-mock-call-id"] = callId;
+  try {
+    const reply = await send(endpoint, path, "POST", signal, JSON.stringify(payload), headers);
+    const { status } = reply;
+    // Only the loopback cloud mock has this explicit no-charge response contract.
+    if (route.provider !== "ollama" && reply.contentType === "application/json"
+      && (status === 400 || status === 401 || status === 403 || status === 429)) {
+      const rejection = mockRejection.safeParse(JSON.parse(reply.body));
+      if (rejection.success && rejection.data.callId === callId) {
+        return { kind: "rejected", proof: { kind: "provider-rejection", status, callId } };
+      }
+    }
+    return { kind: "reply", reply };
+  } catch (error) {
+    if (error instanceof RequestNotSent) return { kind: "rejected", proof: error.proof };
+    throw error;
+  }
 }
 
 const count = z.int().nonnegative().max(10_000_000);

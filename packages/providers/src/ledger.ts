@@ -4,7 +4,11 @@ import { join } from "node:path";
 
 export type Limits = { requests: number; millis: number; micros: number };
 export type Tokens = { input: number; output: number };
-export type Resolution = { kind: "rejected" } | { kind: "completed"; tokens?: Tokens; micros: number };
+export type RejectionProof =
+  | { kind: "connection-refused" }
+  | { kind: "cancelled-before-dispatch" }
+  | { kind: "provider-rejection"; status: 400 | 401 | 403 | 429; callId: string };
+export type Resolution = { kind: "rejected"; proof: RejectionProof } | { kind: "completed"; tokens?: Tokens; micros: number };
 
 export class ModelBudgetError extends Error {}
 
@@ -41,6 +45,11 @@ export class ModelLedger {
         attempt TEXT NOT NULL REFERENCES model_attempts(id), ordinal INTEGER NOT NULL,
         micros INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'reserved',
         input_tokens INTEGER, output_tokens INTEGER, PRIMARY KEY (attempt, ordinal)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS model_call_rejections (
+        attempt TEXT NOT NULL, ordinal INTEGER NOT NULL, proof TEXT NOT NULL,
+        PRIMARY KEY (attempt, ordinal),
+        FOREIGN KEY (attempt, ordinal) REFERENCES model_calls(attempt, ordinal)
       ) STRICT;
     `);
   }
@@ -95,13 +104,38 @@ export class ModelLedger {
   }
 
   settle(id: string, ordinal: number, resolution: Resolution): void {
-    const tokens = resolution.kind === "completed" ? resolution.tokens : undefined;
-    const cost = resolution.kind === "completed" ? resolution.micros : 0;
-    const changed = this.db.prepare(`
-      UPDATE model_calls SET state = ?, micros = ?, input_tokens = ?, output_tokens = ?
-      WHERE attempt = ? AND ordinal = ? AND state = 'reserved' AND micros >= ?
-    `).run(resolution.kind, cost, tokens?.input ?? null, tokens?.output ?? null, id, ordinal, cost);
-    if (!changed.changes) throw new ModelBudgetError("Model response exceeds its reservation or is already settled");
+    this.atomic(() => {
+      if (resolution.kind === "rejected") {
+        const recorded = this.db.prepare(`
+          SELECT proof FROM model_call_rejections WHERE attempt = ? AND ordinal = ?
+        `).get(id, ordinal);
+        if (recorded) {
+          if (recorded.proof === JSON.stringify(resolution.proof)) return;
+          throw new ModelBudgetError("Model rejection already has different evidence");
+        }
+      }
+      const tokens = resolution.kind === "completed" ? resolution.tokens : undefined;
+      const cost = resolution.kind === "completed" ? resolution.micros : 0;
+      const changed = this.db.prepare(`
+        UPDATE model_calls SET state = ?, micros = ?, input_tokens = ?, output_tokens = ?
+        WHERE attempt = ? AND ordinal = ? AND state = 'reserved' AND micros >= ?
+      `).run(resolution.kind, cost, tokens?.input ?? null, tokens?.output ?? null, id, ordinal, cost);
+      if (!changed.changes) throw new ModelBudgetError("Model response exceeds its reservation or is already settled");
+      if (resolution.kind === "rejected") {
+        this.db.prepare("INSERT INTO model_call_rejections (attempt, ordinal, proof) VALUES (?, ?, ?)")
+          .run(id, ordinal, JSON.stringify(resolution.proof));
+      }
+    });
+  }
+
+  rejections(feature: string): { attempt: string; ordinal: number; proof: RejectionProof }[] {
+    return this.db.prepare(`
+      SELECT r.attempt, r.ordinal, r.proof FROM model_call_rejections r
+      JOIN model_attempts a ON a.id = r.attempt WHERE a.feature = ? ORDER BY r.attempt, r.ordinal
+    `).all(feature).map((row) => ({
+      attempt: row.attempt as string, ordinal: row.ordinal as number,
+      proof: JSON.parse(row.proof as string) as RejectionProof,
+    }));
   }
 
   totals(feature: string): Limits & { unresolved: number } {

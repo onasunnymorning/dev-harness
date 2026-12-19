@@ -283,6 +283,22 @@ an incomplete check log at the capture limit, and masked CLI views of archived
 reports. See [ADR 0020](docs/decisions/0020-redact-diagnostic-evidence.md).
 This follow-up is ready for review.
 
+#### PR #1 paid model reservation follow-up
+
+- [x] Release reserved spend only on definitive pre-dispatch failure or a matched, confirmed non-billable mock response. Retain request and time accounting.
+- [x] Persist rejection proof atomically with settlement and include it in routing evidence. Preserve idempotency on reopen and reject conflicting settlement.
+- [x] Permit preapproved first-call fallback on connection refusal or confirmed rate limiting. Preserve the full reservation and paid-call reconciliation block on ambiguous outcomes.
+
+All 22 E07 mock tests passed, including the new refusal, confirmed rejection,
+retry, timeout, and ledger recovery cases. The first full regression passed
+E01–E06 and reported an E07 timeout with more than 15 minutes elapsed for one
+case. The E07 rerun passed with the original assertions and time limits.
+Live local Ollama and all 12 E08 tests also passed, for 117 passing tests
+across E01–E08.
+Live cloud billing remains unverified. See
+[ADR 0022](docs/decisions/0022-definitive-model-call-rejections.md). This
+follow-up is ready for review.
+
 ## 12. Acceptance tests
 | ID | Scenario | Expected result |
 |---|---|---|

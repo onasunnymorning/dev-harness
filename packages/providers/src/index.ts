@@ -89,13 +89,22 @@ class Attempt {
       this.ledger.reserve(this.id, ordinal, this.input.featureId, ceiling, this.limits);
       reserved = true;
       this.sent++;
-      const reply = await modelResponse(this.endpoint, this.route, path, payload, signal);
-      if (reply.status === 429 && this.route.provider !== "ollama") {
-        this.ledger.settle(this.id, ordinal, { kind: "rejected" });
-        this.fallback = this.sent === 1;
-        this.problem = "Approved provider rate-limited the attempt";
+      const response = await modelResponse(this.endpoint, this.route, path, payload, signal, hash([this.id, ordinal]));
+      if (response.kind === "rejected") {
+        const proof = response.proof;
+        this.ledger.settle(this.id, ordinal, { kind: "rejected", proof });
+        const rateLimited = proof.kind === "provider-rejection" && proof.status === 429;
+        this.fallback = this.sent === 1 && !signal.aborted && (proof.kind === "connection-refused" || rateLimited);
+        if (proof.kind === "connection-refused") this.problem = "The approved model endpoint refused the connection before dispatch";
+        else if (proof.kind === "cancelled-before-dispatch") this.problem = "The model call was cancelled before dispatch";
+        else {
+          const reasons = { 400: "Request validation failed", 401: "Authentication failed", 403: "Authorization failed", 429: "Rate limit reached" };
+          this.problem = rateLimited ? "Approved provider rate-limited the attempt"
+            : `Approved provider confirmed a non-billable rejection (${proof.status}). ${reasons[proof.status]}`;
+        }
         return rejection(id);
       }
+      const { reply } = response;
       if (reply.status !== 200 || reply.contentType !== "text/event-stream") throw new Error("Provider did not return a model stream");
       const tokens = usageFromStream(reply.body, this.route);
       if (tokens && (tokens.input > this.route.inputLimit || tokens.output > this.route.outputLimit)) {
@@ -231,6 +240,7 @@ export class RoutedCodingAgent implements CodingAgent {
             ({ route, status, summary, requests, usage, evidence })),
           result: completed,
           budget: ledger.totals(input.featureId),
+          rejections: ledger.rejections(input.featureId),
         })));
         return completed;
       } finally {

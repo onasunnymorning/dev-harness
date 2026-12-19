@@ -3,7 +3,8 @@ import { createServer } from "node:http";
 import type { IncomingHttpHeaders, ServerResponse } from "node:http";
 import { replacement } from "./fixture.js";
 
-type Mode = "normal" | "rate-limited" | "disconnect" | "stall" | "unknown-usage" | "redirect";
+type Mode = "normal" | "rate-limited" | "invalid-request" | "unauthorized" | "forbidden"
+  | "unconfirmed-rejection" | "wrong-rejection-proof" | "disconnect" | "stall" | "unknown-usage" | "redirect";
 type Body = {
   model: string;
   messages: { role: string; content: unknown }[];
@@ -57,8 +58,17 @@ export async function mock(provider: "openai" | "anthropic", mode: Mode = "norma
       for await (const chunk of request) raw += String(chunk);
       const body = JSON.parse(raw) as Body;
       calls.push({ headers: request.headers, body, raw, path: request.url });
-      if (mode === "rate-limited") {
-        response.writeHead(429).end();
+      if (mode === "rate-limited" || mode === "invalid-request" || mode === "unauthorized"
+        || mode === "forbidden" || mode === "wrong-rejection-proof") {
+        const status = mode === "rate-limited" ? 429 : mode === "unauthorized" ? 401 : mode === "forbidden" ? 403 : 400;
+        response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({
+          outcome: "non-billable-rejection",
+          callId: mode === "wrong-rejection-proof" ? "f".repeat(64) : request.headers["x-dh-mock-call-id"],
+        }));
+        return;
+      }
+      if (mode === "unconfirmed-rejection") {
+        response.writeHead(400, { "content-type": "application/json" }).end('{"error":"Request failed"}');
         return;
       }
       if (mode === "redirect") {
