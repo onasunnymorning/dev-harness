@@ -145,3 +145,20 @@ export const approvalSchema = z.discriminatedUnion("kind", [
 export type Feature = z.infer<typeof featureSchema>;
 export type Plan = z.infer<typeof planSchema>;
 export type Approval = z.infer<typeof approvalSchema>;
+
+// Keep delivery capabilities separate from the schema used to read archived revisions.
+export function assertDeliveryStrategy(plan: Plan): void {
+  const { strategy, integrationMode } = plan.delivery;
+  if (strategy === "single") return;
+  if (integrationMode !== "atomic") {
+    throw new Error(`Multiple PRs require atomic integration. Use atomic mode for ${strategy} delivery.`);
+  }
+  for (const { id, dependsOn } of plan.workItems) {
+    if (strategy === "stacked" && dependsOn.length > 1) {
+      throw new Error(`Stacked delivery supports at most one immediate parent per child. ${id} depends on ${dependsOn.join(", ")}.`);
+    }
+    if (strategy === "parallel" && dependsOn.length > 0) {
+      throw new Error(`Parallel delivery requires independent work items. ${id} depends on ${dependsOn.join(", ")}.`);
+    }
+  }
+}

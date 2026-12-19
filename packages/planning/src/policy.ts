@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import { assertDeliveryStrategy } from "@dh/contracts";
 import type { Plan } from "@dh/contracts";
 import { modelRoutingSchema } from "./models.js";
 
@@ -70,6 +71,7 @@ export function assertPolicy(plan: Plan, policy: PlanningPolicy): void {
   if (policy.requireAtomicForMultiple && plan.delivery.strategy !== "single" && plan.delivery.integrationMode !== "atomic") {
     throw new Error("Trusted policy requires atomic integration for multiple deliveries");
   }
+  assertDeliveryStrategy(plan);
   const ids = new Set(plan.acceptanceCriteria.map(({ id }) => id));
   for (const check of policy.requiredChecks) {
     if (check.execution?.criteria.some((id) => !ids.has(id))) {

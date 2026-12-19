@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { approvalSchema } from "@dh/contracts";
+import { approvalSchema, assertDeliveryStrategy } from "@dh/contracts";
 import type { Approval, Plan } from "@dh/contracts";
 
 export const oid = z.string().regex(/^[a-f0-9]{40}$/);
@@ -57,17 +57,9 @@ export function assertDeliveryApproval(binding: Binding, delivery: Evidence, app
 
 export function orderItems(plan: Plan): Plan["workItems"] {
   if (plan.workItems.length > 16) throw new Error("E06 supports at most 16 fixture work items");
-  if (plan.delivery.strategy !== "single" && plan.delivery.integrationMode !== "atomic") {
-    throw new Error("Multiple PRs require atomic integration in this fixture");
-  }
+  assertDeliveryStrategy(plan);
   const remaining = new Map(plan.workItems.map((item) => {
     itemId.parse(item.id);
-    if (plan.delivery.strategy === "stacked" && item.dependsOn.length > 1) {
-      throw new Error("Stacked delivery requires one immediate parent per child");
-    }
-    if (plan.delivery.strategy === "parallel" && item.dependsOn.length) {
-      throw new Error("Parallel delivery requires independent work items");
-    }
     return [item.id, item];
   }));
   const ordered: Plan["workItems"] = [];

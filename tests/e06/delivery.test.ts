@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Client, Connection } from "@temporalio/client";
-import { branchFor, deliveryApprovalUpdate, deliveryStatusQuery } from "@dh/delivery";
+import { branchFor, deliveryApprovalUpdate, deliveryStatusQuery, orderItems } from "@dh/delivery";
 import type { ArtifactRef, Delivery, DeliveryRequest, DeliveryStatus, MergeApproval } from "@dh/delivery";
 import { deliveryActivities } from "@dh/delivery/activities";
 import { DisposableGit, IntegrationConflict } from "@dh/delivery/git";
@@ -19,6 +19,7 @@ import { prepareGate } from "@dh/quality/gate";
 import type { Observation } from "@dh/quality/gate";
 import { LocalStore } from "@dh/storage";
 import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
+import { publishLegacyPlan } from "../e04/legacy-plan.js";
 import { mockGitHub } from "./mock-github.js";
 
 const serverScript = fileURLToPath(new URL("../../scripts/temporal-dev.sh", import.meta.url));
@@ -86,6 +87,7 @@ afterAll(async () => {
 }, 16_000);
 
 type Scenario = {
+  legacyApproval?: boolean;
   strategy?: Draft["delivery"]["strategy"]; dependencies?: string[][]; conflict?: boolean; missingGateInput?: boolean;
   changedCheck?: "src/check.mjs" | "src/check-helper.mjs";
 };
@@ -129,8 +131,11 @@ async function setup(name: string, options: Scenario = {}) {
     const repository = store.registerRepository(git.root);
     const planning = new Planning(store, home, { async propose(input) { return input.draft; } });
     const feature = planning.createFeature(repository.id, name);
-    const plan = await planning.generate(planning.openSession(feature.id), draft);
-    planning.approve(feature.id, plan);
+    const session = planning.openSession(feature.id);
+    const plan = options.legacyApproval
+      ? publishLegacyPlan(store, session, draft, true)
+      : await planning.generate(session, draft);
+    if (!options.legacyApproval) planning.approve(feature.id, plan);
     const binding = {
       featureId: feature.id, revision: plan.revision, planHash: plan.planHash, policyHash: plan.policyHash,
     };
@@ -264,6 +269,20 @@ it("recovers a single delivery across branch publication, ambiguous PR create, a
   } finally { await worker.stop(); }
 }, 95_000);
 
+it("incorporates dependent work items into a single PR with their reviewed ancestry", async () => {
+  const fixture = await setup("single-chain", { dependencies: [[], ["WI-01"]] });
+  const { request, git, api, heads } = fixture;
+  const final = await prepare(fixture);
+  expect(api.behavior.createCalls).toBe(1);
+  expect(final.pull).toMatchObject({ base: "main", head: branchFor(request, "integration") });
+  expect(final.components).toEqual([
+    { itemId: "WI-01", sha: heads.get("WI-01"), lineage: "incorporated" },
+    { itemId: "WI-02", sha: heads.get("WI-02"), lineage: "incorporated" },
+  ]);
+  expect(git.contains(heads.get("WI-02")!, heads.get("WI-01")!)).toBe(true);
+  expect(git.contains(final.integrationSha, heads.get("WI-02")!)).toBe(true);
+}, 25_000);
+
 it.each(["stacked", "parallel"] as const)("publishes %s PR topology and reruns checks on an atomic integration head", async (strategy) => {
   const fixture = await setup(strategy, { strategy });
   const { request, git, api, heads, home } = fixture;
@@ -302,12 +321,24 @@ it("blocks an ambiguous PR operation without sending another create request", as
   expect(fixture.api.records).toHaveLength(0);
 }, 25_000);
 
-it("blocks unsupported topology before publishing refs and records integration conflicts without a final PR", async () => {
-  const unsupported = await setup("join", { strategy: "stacked", dependencies: [[], [], ["WI-01", "WI-02"]] });
+it("blocks unsupported topology in a legacy approval before publishing refs or PRs", async () => {
+  const unsupported = await setup("join", { strategy: "stacked", dependencies: [[], [], ["WI-01", "WI-02"]], legacyApproval: true });
+  const store = new LocalStore(unsupported.home);
+  try {
+    const planning = new Planning(store, unsupported.home, { async propose(input) { return input.draft; } });
+    const { plan, approval } = planning.show(unsupported.request.featureId);
+    expect(approval?.planHash).toBe(unsupported.request.planHash);
+    expect(() => orderItems(plan)).toThrow(/one immediate parent.*WI-03 depends on WI-01, WI-02/);
+  } finally { store.close(); }
   await expect(unsupported.activities.deliver(unsupported.request, signal))
     .resolves.toMatchObject({ phase: "BLOCKED", reason: /one immediate parent/ });
   expect(unsupported.api.behavior.createCalls).toBe(0);
-  expect(unsupported.git.branch(branchFor(unsupported.request, "WI-01"))).toBeUndefined();
+  for (const role of [...unsupported.heads.keys(), "integration"]) {
+    expect(unsupported.git.branch(branchFor(unsupported.request, role))).toBeUndefined();
+  }
+}, 25_000);
+
+it("records integration conflicts without a final PR", async () => {
   const conflicted = await setup("conflict", { strategy: "parallel", conflict: true });
   const result = await conflicted.activities.deliver(conflicted.request, signal);
   expect(result).toMatchObject({ phase: "BLOCKED", reason: /conflict/ });

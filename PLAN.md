@@ -299,6 +299,38 @@ Live cloud billing remains unverified. See
 [ADR 0022](docs/decisions/0022-definitive-model-call-rejections.md). This
 follow-up is ready for review.
 
+#### PR #1 delivery strategy validation follow-up
+
+- [x] Check the delivery strategy against the work-item dependencies before invoking the architect, publishing a proposal, approving a plan, starting execution, and ordering delivery.
+- [x] Support dependent work items in one PR. Require at most one immediate parent per stacked item, independent parallel items, and atomic integration for both multi-PR strategies.
+- [x] Keep historical plans readable and valid approvals reusable. Require a corrected revision and fresh approval for incompatible plans.
+
+All 12 targeted acceptance tests and the full 127-test E01–E08 regression
+passed locally. The disposable Git and mock GitHub fixtures verified that
+two dependent checkpoints reached one PR and an incompatible historical
+stack stopped before branch or PR publication. The regression included
+live local Ollama. See [ADR 0023](docs/decisions/0023-shared-delivery-strategy-validation.md).
+This follow-up is ready for review.
+
+#### PR #1 canonical plan YAML and hash stability
+
+- [x] Pin the E01 reference plan's exact YAML bytes and SHA-256 in a synthetic approval test.
+- [x] Verify that reordered mapping keys preserve approval and that changes to content, revision or sequence order invalidate it.
+- [x] Confirm that a formatting-only change breaks the compatibility checks and document the review required for future encoding changes.
+
+All seven focused cases passed. An independent SHA-256 check matched the
+822-byte [reference YAML](tests/unit/fixtures/plan-v1.yaml). In a disposable
+copy, changing indentation from two spaces to four preserved the parsed
+plan and caused four tests to fail as expected, including verification of
+the original approval. See [ADR 0030](docs/decisions/0030-canonical-plan-compatibility.md).
+
+All 184 E01–E08 tests passed across the final runs, including live local
+Ollama and simulated GitHub delivery. During overlapping Docker runs,
+one E05 recovery test lacked a passing check before the simulated
+interruption. All 15 E05 tests passed in isolation with unchanged limits
+and assertions. The initial cause remains unconfirmed. Typechecking and
+whitespace checks passed. Ready for review.
+
 ## 12. Acceptance tests
 | ID | Scenario | Expected result |
 |---|---|---|

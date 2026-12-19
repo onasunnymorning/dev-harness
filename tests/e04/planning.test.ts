@@ -13,6 +13,7 @@ import type { Draft } from "@dh/planning";
 import { LocalStore } from "@dh/storage";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { parse } from "yaml";
+import { publishLegacyPlan } from "./legacy-plan.js";
 
 const cli = fileURLToPath(new URL("../../apps/cli/dist/main.js", import.meta.url));
 const draft: Draft = {
@@ -65,11 +66,11 @@ function successful(args: string[], input = "") {
   return result;
 }
 
-function writePolicy(command = "pnpm fixture-check") {
+function writePolicy(command = "pnpm fixture-check", requireAtomicForMultiple = true) {
   mkdirSync(join(home, "config"), { recursive: true });
   writeFileSync(join(home, "config", "planning-policy.json"), JSON.stringify({
     schemaVersion: 1, limits: { maxActiveMinutes: 240, maxModelSpendUsdCents: 2000, maxRepairCycles: 3 },
-    allowedStrategies: ["single", "stacked", "parallel"], requireAtomicForMultiple: true,
+    allowedStrategies: ["single", "stacked", "parallel"], requireAtomicForMultiple,
     requiredChecks: [{ id: "fixture", command }],
   }));
 }
@@ -170,6 +171,65 @@ it("rejects invalid dependencies, incomplete coverage, budget violations and for
   } });
   await expect(forged.generate(session, draft)).rejects.toThrow(/Unrecognized key/);
   expect(store.getPublishedPlan(featureId)).toBeUndefined();
+});
+
+it("rejects unsupported delivery strategies before invoking the architect or publishing a plan", async () => {
+  writePolicy("pnpm fixture-check", false);
+  let calls = 0;
+  const planner = new Planning(store, home, { async propose(input) { calls++; return input.draft; } });
+  const session = planner.openSession(featureId);
+  const stacked = structuredClone(draft);
+  stacked.delivery = { strategy: "stacked", integrationMode: "atomic" };
+  stacked.workItems.push({ id: "WI-03", title: "Join", dependsOn: ["WI-01", "WI-02"], criteria: ["AC-02"] });
+  await expect(planner.generate(session, stacked)).rejects.toThrow(/one immediate parent.*WI-03 depends on WI-01, WI-02/);
+  const parallel = structuredClone(draft);
+  parallel.delivery = { strategy: "parallel", integrationMode: "atomic" };
+  await expect(planner.generate(session, parallel)).rejects.toThrow(/independent work items.*WI-02 depends on WI-01/);
+  const direct = { ...draft, delivery: { strategy: "stacked", integrationMode: "direct" } } as const;
+  await expect(planner.generate(session, direct)).rejects.toThrow(/require atomic integration/);
+  expect(calls).toBe(0);
+  expect(store.getPublishedPlan(featureId)).toBeUndefined();
+  expect(store.listPlanApprovals(featureId)).toEqual([]);
+});
+
+it("rejects an incompatible strategy introduced by the architect before publication", async () => {
+  const planner = new Planning(store, home, { async propose() {
+    return { ...draft, delivery: { strategy: "parallel", integrationMode: "atomic" } };
+  } });
+  await expect(planner.generate(planner.openSession(featureId), draft)).rejects.toThrow(/WI-02 depends on WI-01/);
+  expect(store.getPublishedPlan(featureId)).toBeUndefined();
+  expect(store.listArtifacts(featureId, "plan-v")).toEqual([]);
+});
+
+it.each([false, true])("keeps an incompatible historical plan readable and requires a corrected revision (approved=%s)", async (approved) => {
+  const legacy = structuredClone(draft);
+  legacy.delivery = { strategy: "parallel", integrationMode: "atomic" };
+  const binding = publishLegacyPlan(store, planning.openSession(featureId), legacy, approved);
+  const view = planning.show(featureId);
+  expect(view).toMatchObject({ ...binding, plan: legacy });
+  expect(() => planning.approve(featureId, binding)).toThrow(/WI-02 depends on WI-01/);
+  expect(planning.approvals(featureId)).toHaveLength(approved ? 1 : 0);
+  if (approved) {
+    expect(() => planning.approvedForExecution(featureId, binding)).toThrow(/WI-02 depends on WI-01/);
+    const run = command(["run", featureId, "--task-queue", "legacy-fixture"]);
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain("WI-02 depends on WI-01");
+  }
+  const corrected = await planning.generate(planning.openSession(featureId), draft);
+  expect(corrected.revision).toBe(2);
+  expect(corrected.approval).toBeUndefined();
+  planning.approve(featureId, corrected);
+  expect(planning.approvedForExecution(featureId, corrected).plan).toEqual(corrected.plan);
+  expect(planning.show(featureId, 1)).toEqual({ ...view, superseded: true });
+});
+
+it("reuses a valid historical delivery strategy with its original plan hash and approval", () => {
+  const binding = publishLegacyPlan(store, planning.openSession(featureId), draft, true);
+  const view = planning.show(featureId);
+  expect(view.approval?.planHash).toBe(binding.planHash);
+  expect(planning.approve(featureId, binding)).toEqual(view.approval);
+  expect(planning.approvedForExecution(featureId, binding).plan).toEqual(view.plan);
+  expect(planning.show(featureId)).toEqual(view);
 });
 
 it("keeps historical approvals and rejects base and policy changes after preview", async () => {
