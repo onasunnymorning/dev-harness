@@ -152,10 +152,12 @@ it("keeps the runtime offline and keeps host canaries and repository config outs
   });
   const id = await docker.create(workspace, "probe");
   try {
+    expect(await docker.networkMode(id)).toBe("none");
     const output: unknown[] = [];
     expect(await docker.attach(id, { hostPaths }, AbortSignal.timeout(8_000), (line) => output.push(JSON.parse(line)))).toBe(0);
     expect(output).toEqual([{ type: "probe", value: {
       uid: 1000, imageWritable: false, visibleCanaries: [], dockerSocket: false,
+      activeInterfaces: ["lo"],
       hostReachable: false, externalRoute: false,
     } }]);
   } finally { await docker.remove(workspace, id); }

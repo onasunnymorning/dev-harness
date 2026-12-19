@@ -137,7 +137,11 @@ A check intended for execution must include an explicit definition within its tr
 }
 ```
 
-The E05 fixture runner accepts Node scripts committed under `src/`. The original `command` string stays available for display in E04 plans. An executable definition and fresh plan approval are required before the runner can use that check. The suite uses scripted provider responses, a disposable local Git repository, and a separate acceptance ref.
+The E05 fixture runner loads the check entry point from the approved base under `src/`. Add any verifier helpers to `execution.protectedPaths`. The harness checks that every one of these files matches the candidate and supplies only those files to the verifier. The original `command` string stays available for display in E04 plans.
+
+A verifier exports a default check function that receives `args`, `read`, `run`, `call`, and `log`. `read(path)` returns candidate source as text or `null`. `run(path, stdin)` executes a candidate `.mjs` script in a separate offline container. `call(path, exportName, args)` reads an exported value or invokes an exported function there. Both return the exit code and bounded stdout and stderr. The verifier asserts on those results and throws on failure. See [ADR 0018](docs/decisions/0018-isolated-quality-verifier.md) for the trust boundary and evidence rules.
+
+Previously recorded checks remain available as history. If a pending execution has results from the earlier runner, generate and approve a fresh plan revision to produce new check evidence before approving integration. The suite uses scripted provider responses, a disposable local Git repository, and a separate acceptance ref.
 
 ## Verify E06 Git and PR delivery
 

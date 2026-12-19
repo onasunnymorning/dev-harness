@@ -59,7 +59,18 @@ export class DockerFixture {
     return await this.docker(["container", "inspect", "--format", "{{.State.Running}}", id]) === "true";
   }
 
-  async create(workspace: string, mode: "implementer" | "probe" | "architect" | "reviewer" | "check" | "relay" = "implementer"): Promise<string> {
+  async networkMode(id: string): Promise<string> {
+    if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("Invalid fixture container ID");
+    return this.docker(["container", "inspect", "--format", "{{.HostConfig.NetworkMode}}", id]);
+  }
+
+  async exited(id: string, code: number): Promise<boolean> {
+    if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("Invalid fixture container ID");
+    const state = await this.docker(["container", "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}", id]);
+    return state === `exited ${code} false`;
+  }
+
+  async create(workspace: string, mode: "implementer" | "probe" | "architect" | "reviewer" | "verify" | "candidate" | "relay" = "implementer"): Promise<string> {
     const image = await this.docker(["image", "inspect", "--format", "{{.Id}}", fixtureImage]);
     if (!/^sha256:[a-f0-9]{64}$/.test(image)) throw new Error("Invalid fixture image ID");
     const id = await this.docker([
@@ -73,6 +84,25 @@ export class DockerFixture {
     ]);
     if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("Invalid fixture container ID");
     return id;
+  }
+
+  capture(id: string, payload: unknown, signal: AbortSignal): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    signal.throwIfAborted();
+    if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("Invalid fixture container ID");
+    const input = JSON.stringify(payload) + "\n";
+    if (Buffer.byteLength(input) > maxOutput) throw new Error("Fixture input too large");
+    return new Promise((resolve, reject) => {
+      const child = execFile("docker", [...this.args, "container", "start", "-ai", id], {
+        env: this.env, signal, encoding: "utf8", maxBuffer: 8192, killSignal: "SIGKILL",
+      }, (error, stdout, stderr) => {
+        if (signal.aborted) reject(signal.reason);
+        else if (!error) resolve({ exitCode: 0, stdout, stderr });
+        else if (typeof error.code === "number") resolve({ exitCode: error.code, stdout, stderr });
+        else reject(error);
+      });
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(input);
+    });
   }
 
   async attach(

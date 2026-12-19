@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { checkExecutionSchema } from "@dh/planning";
 
 export const revisionHash = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -10,7 +11,7 @@ export const runRequestSchema = z.strictObject({
   revision: z.int().positive(), planHash: digest, policyHash: digest,
 });
 export type RunRequest = z.infer<typeof runRequestSchema>;
-export type CheckDefinition = { id: string; argv: [string, string, ...string[]]; timeoutMs: number; criteria: string[] };
+export type CheckDefinition = { id: string } & z.infer<typeof checkExecutionSchema>;
 export type Run = RunRequest & {
   baseSha: string; itemId: string; criteria: { id: string; description: string }[];
   checks: CheckDefinition[]; maxRepairCycles: number; activeMs: number;

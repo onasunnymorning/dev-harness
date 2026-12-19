@@ -8,7 +8,7 @@ import type {
 } from "./contracts.js";
 import { candidateDiff, createCandidate, publishCandidate, readSource, sourcePath, valueSource } from "./fixture.js";
 import type { Fixture } from "./fixture.js";
-import { runGate } from "./gate.js";
+import { prepareGate, runGate, verifyObservation } from "./gate.js";
 import type { Observation } from "./gate.js";
 import { OfflineFixtureReviewer } from "./reviewer.js";
 import type { Reviewer } from "./reviewer.js";
@@ -116,18 +116,21 @@ export function qualityPipeline(home: string, workspace: QualityWorkspace, revie
     async checks(run: Run, number: number, sha: string, signal: AbortSignal): Promise<CheckResult[]> {
       workspace.diff(sha);
       const files = workspace.snapshot(sha);
+      const base = workspace.snapshot(run.baseSha);
       const output: CheckResult[] = [];
       for (const check of run.checks) {
         const key = resultPrefix(run, number);
         const name = `${key}-check-${check.id}.json`;
+        const gate = prepareGate(check, base, files);
         const found = read<CheckRecord>(run, name);
         if (found) {
           assertCheck(run, sha, check, found.value);
-          output.push({ ...found.ref, id: check.id, sha, status: found.value.observation.status });
+          const observation = verifyObservation(found.value.observation, gate.verification);
+          output.push({ ...found.ref, id: check.id, sha, status: observation.status });
           continue;
         }
         signal.throwIfAborted();
-        const observation = await runGate(home, `${run.featureId}/${key}/${check.id}`, check, files, signal);
+        const observation = await runGate(home, `${run.featureId}/${key}/${check.id}`, gate, signal);
         const ref = save(run, name, { binding: bind(run, sha), checkId: check.id, observation });
         output.push({ ...ref, id: check.id, sha, status: observation.status });
       }
@@ -160,6 +163,9 @@ export function qualityPipeline(home: string, workspace: QualityWorkspace, revie
       if (!same(run, current)) throw new Error("Approved execution binding changed");
       const { sha, review, number } = attempt;
       const refs = mapEvidence(run, attempt);
+      workspace.diff(sha);
+      const base = workspace.snapshot(run.baseSha);
+      const files = workspace.snapshot(sha);
       for (const check of attempt.checks) {
         const definition = run.checks.find(({ id }) => id === check.id)!;
         const name = `${resultPrefix(run, number)}-check-${check.id}.json`;
@@ -168,6 +174,7 @@ export function qualityPipeline(home: string, workspace: QualityWorkspace, revie
           throw new Error("Passing check artifact is missing or invalid");
         }
         assertCheck(run, sha, definition, saved.value);
+        verifyObservation(saved.value.observation, prepareGate(definition, base, files).verification);
       }
       const name = `${resultPrefix(run, number)}-review.json`;
       const saved = read<ReviewRecord>(run, name);

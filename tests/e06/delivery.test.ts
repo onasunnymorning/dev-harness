@@ -14,6 +14,9 @@ import { DisposableGit } from "@dh/delivery/git";
 import { GitHubFixturePullRequests } from "@dh/delivery/github";
 import { Planning } from "@dh/planning";
 import type { Draft } from "@dh/planning";
+import type { CheckDefinition } from "@dh/quality";
+import { prepareGate } from "@dh/quality/gate";
+import type { Observation } from "@dh/quality/gate";
 import { LocalStore } from "@dh/storage";
 import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
 import { mockGitHub } from "./mock-github.js";
@@ -84,6 +87,7 @@ afterAll(async () => {
 
 type Scenario = {
   strategy?: Draft["delivery"]["strategy"]; dependencies?: string[][]; conflict?: boolean; missingGateInput?: boolean;
+  changedCheck?: "src/check.mjs" | "src/check-helper.mjs";
 };
 
 async function setup(name: string, options: Scenario = {}) {
@@ -108,16 +112,17 @@ async function setup(name: string, options: Scenario = {}) {
     budget: { maxActiveMinutes: 1, maxModelSpendUsdCents: 0, maxRepairCycles: 0 },
   };
   const policyPath = join(home, "config", "planning-policy.json");
+  const { id: checkId, ...execution }: CheckDefinition = {
+    id: "integration", argv: ["node", "src/check.mjs", ...(options.missingGateInput ? ["src/missing.mjs"] : paths)],
+    protectedPaths: ["src/check-helper.mjs"], timeoutMs: 2000, criteria: workItems.flatMap(({ criteria }) => criteria),
+  };
+  const base = git.snapshot(git.baseSha);
+  const verification = prepareGate({ id: checkId, ...execution }, base, base).verification;
   mkdirSync(join(home, "config"), { recursive: true });
   writeFileSync(policyPath, JSON.stringify({
     schemaVersion: 1, limits: { maxActiveMinutes: 240, maxModelSpendUsdCents: 2000, maxRepairCycles: 3 },
     allowedStrategies: ["single", "stacked", "parallel"], requireAtomicForMultiple: true,
-    requiredChecks: [{
-      id: "integration", command: "node src/check.mjs", execution: {
-        argv: ["node", "src/check.mjs", ...(options.missingGateInput ? ["src/missing.mjs"] : paths)],
-        timeoutMs: 2000, criteria: workItems.flatMap(({ criteria }) => criteria),
-      },
-    }],
+    requiredChecks: [{ id: checkId, command: "node src/check.mjs", execution }],
   }));
   const store = new LocalStore(home);
   try {
@@ -139,11 +144,14 @@ async function setup(name: string, options: Scenario = {}) {
       const parent = heads.get(item.dependsOn[0] ?? "") ?? git.baseSha;
       const sha = git.checkpoint(parent, [{
         path: paths[i]!, content: `export const value = "${item.id}";\n`,
-      }], `fixture/${item.id}`);
+      }, ...(options.changedCheck ? [{ path: options.changedCheck, content: '// Different check file\n' }] : [])], `fixture/${item.id}`);
       heads.set(item.id, sha);
       const evidenceBinding = { ...binding, baseSha: git.baseSha, itemId: item.id, sha };
       const label = item.id.toLowerCase();
-      const check = save(`e06-seed-${label}-check.json`, { binding: evidenceBinding, observation: { status: "passed" } });
+      const check = save(`e06-seed-${label}-check.json`, {
+        binding: evidenceBinding, checkId,
+        observation: { status: "passed", exitCode: 0, log: "", truncated: false, verification },
+      });
       const review = save(`e06-seed-${label}-review.json`, {
         binding: evidenceBinding, review: { reviewedSha: sha }, unresolved: [],
       });
@@ -208,6 +216,12 @@ it("recovers a single delivery across branch publication, ambiguous PR create, a
     const head = git.branch(branchFor(request, "integration"));
     expect(head).toBe(fixture.heads.get("WI-01"));
     expect(api.behavior.createCalls).toBe(0);
+    const evidenceStore = new LocalStore(home);
+    const evidence = (() => {
+      try { return evidenceStore.getArtifact(request.featureId, `e06-v${request.revision}-integration-integration.json`)?.artifact; }
+      finally { evidenceStore.close(); }
+    })();
+    expect(evidence).toBeDefined();
     api.behavior.createFault = "hold-after";
     await replace();
     await until(() => api.records.length, (count) => count === 1);
@@ -220,6 +234,11 @@ it("recovers a single delivery across branch publication, ambiguous PR create, a
     if (pending.phase !== "AWAITING_MERGE_APPROVAL") throw new Error(JSON.stringify(pending));
     expect(pending.delivery.pull.number).toBe(1);
     expect(pending.delivery.integrationSha).toBe(head);
+    const recoveredReport = artifact<{ checks: ArtifactRef[] }>(home, request.featureId, pending.delivery.report);
+    expect(recoveredReport.checks).toMatchObject([{ artifact: evidence!.name, sha256: evidence!.sha256 }]);
+    expect(artifact(home, request.featureId, recoveredReport.checks[0]!)).toMatchObject({
+      expected: { integrationSha: head }, observation: { status: "passed", verification: { verifierVersion: 1 } },
+    });
     expect(api.behavior.createCalls).toBe(1);
     expect(api.behavior.mergeCalls).toBe(0);
     expect(git.branch("main")).toBe(git.baseSha);
@@ -349,6 +368,69 @@ it("rejects failed integration, stale CI, changed policy or evidence, and concur
   expect(raced.git.branch("main")).toBe(advanced);
   expect(raced.api.records[0]?.receipt).toBeUndefined();
 }, 40_000);
+
+it.each(["src/check.mjs", "src/check-helper.mjs"] as const)("blocks delivery when a checkpoint changed %s", async (path) => {
+  const fixture = await setup("changed-check", { changedCheck: path });
+  await expect(fixture.activities.deliver(fixture.request, signal)).resolves.toMatchObject({
+    phase: "BLOCKED", reason: expect.stringContaining(`missing or changed protected file: ${path}`),
+  });
+  expect(fixture.api.behavior.createCalls).toBe(0);
+  expect(fixture.git.branch(branchFor(fixture.request, "integration"))).toBeUndefined();
+}, 15_000);
+
+it("rejects check files that cannot round-trip as UTF-8", () => {
+  const directory = mkdtempSync(join(sandbox, "check-encoding-"));
+  const git = DisposableGit.create(join(directory, "repo"));
+  const object = (args: string[], input: Buffer | string) => execFileSync("git", ["-C", git.root, ...args], {
+    input, encoding: "utf8", timeout: 4000,
+  }).trim();
+  const blob = object(["hash-object", "-w", "--stdin"], Buffer.from([0xff]));
+  const source = object(["mktree"], `100644 blob ${blob}\tcheck.mjs\n`);
+  const tree = object(["mktree"], `040000 tree ${source}\tsrc\n`);
+  expect(() => git.snapshot(tree)).toThrow(/valid UTF-8/);
+});
+
+it("rechecks protected files on the integrated snapshot before final publication", async () => {
+  const fixture = await setup("changed-on-integration");
+  const { git, request, api } = fixture;
+  const integrate = git.integrate.bind(git);
+  git.integrate = (...args) => git.checkpoint(integrate(...args), [{
+    path: "src/check-helper.mjs", content: "// Different integrated helper\n",
+  }], "Unexpected fixture integration change");
+  await expect(fixture.activities.deliver(request, signal)).resolves.toMatchObject({
+    phase: "BLOCKED", reason: expect.stringContaining("missing or changed protected file: src/check-helper.mjs"),
+  });
+  expect(git.branch(branchFor(request, "integration"))).toBeUndefined();
+  expect(api.behavior.createCalls).toBe(0);
+}, 15_000);
+
+it.each(["legacy verifier", "wrong check bundle", "wrong integration SHA"])("blocks pending merge evidence from %s", async (caseName) => {
+  const fixture = await setup("stale-verification");
+  const { home, request, git, api } = fixture;
+  const delivery = await prepare(fixture);
+  const report = artifact<{ checks: (ArtifactRef & { id: string; status: string })[] }>(home, request.featureId, delivery.report);
+  const check = report.checks[0]!;
+  const record = artifact<{
+    expected: { integrationSha: string }; observation: { verification?: Observation["verification"] };
+  }>(home, request.featureId, check);
+  if (caseName === "legacy verifier") delete record.observation.verification;
+  else if (caseName === "wrong check bundle") record.observation.verification!.checkFiles[0]!.sha256 = "f".repeat(64);
+  else record.expected.integrationSha = git.baseSha;
+  const store = new LocalStore(home);
+  try {
+    const replacement = store.putArtifact(request.featureId, "synthetic-stale-check.json", Buffer.from(JSON.stringify(record)));
+    report.checks[0] = { ...check, artifact: replacement.name, sha256: replacement.sha256 };
+    const revised = store.putArtifact(request.featureId, "synthetic-stale-integration.json", Buffer.from(JSON.stringify(report)));
+    const pending = { ...delivery, evidenceHash: revised.sha256, report: { artifact: revised.name, sha256: revised.sha256 } };
+    api.ready(delivery.pull.number);
+    await expect(fixture.activities.finish(request, pending, approval(request, pending), signal)).resolves.toMatchObject({
+      phase: "BLOCKED", reason: expect.stringMatching(caseName === "wrong integration SHA"
+        ? /approved head and base/ : /current verifier/),
+    });
+    expect(api.behavior.mergeCalls).toBe(0);
+    expect(git.branch("main")).toBe(git.baseSha);
+  } finally { store.close(); }
+}, 15_000);
 
 it("refuses an unexpected branch head, matching PR owned by another operation, and any live API URL", async () => {
   const fixture = await setup("mismatch");

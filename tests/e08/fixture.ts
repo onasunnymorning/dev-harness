@@ -38,19 +38,27 @@ const cli = [
   'process.stdout.write(JSON.stringify(summarize(readFileSync(0, "utf8"))) + "\\n");',
   "",
 ].join("\n");
-const checks = [
-  'import assert from "node:assert/strict";',
-  'import { spawnSync } from "node:child_process";',
-  'import { summarize } from "./summary.mjs";',
-  'const values = [JSON.stringify({ level: "info" }), JSON.stringify({ level: "warn" })];',
-  'assert.deepEqual(summarize(values.join("\\n")), { info: 1, warn: 1 });',
-  'assert.deepEqual(summarize([values[0], "{invalid", values[0], "", values[1]].join("\\n")), { info: 2, warn: 1 });',
-  'assert.deepEqual(summarize("broken\\n\\n{"), {});',
-  'const cli = spawnSync(process.execPath, ["src/cli.mjs"], { input: [values[0], "broken", values[0]].join("\\n"), encoding: "utf8" });',
-  'assert.equal(cli.status, 0, cli.stderr);',
-  'assert.deepEqual(JSON.parse(cli.stdout), { info: 2 });',
-  'console.log("All JSON Lines parsing checks passed");', "",
-].join("\n");
+function checkSource(badCheck: boolean) {
+  return [
+    'import assert from "node:assert/strict";',
+    'export default async function check({ call, run, log }) {',
+    '  async function summarize(input) {',
+    '    const result = await call("src/summary.mjs", "summarize", [input]);',
+    '    assert.equal(result.exitCode, 0, result.stderr);',
+    '    return JSON.parse(result.stdout);',
+    '  }',
+    '  const values = [JSON.stringify({ level: "info" }), JSON.stringify({ level: "warn" })];',
+    '  assert.deepEqual(await summarize(values.join("\\n")), { info: 1, warn: 1 });',
+    '  assert.deepEqual(await summarize([values[0], "{invalid", values[0], "", values[1]].join("\\n")), { info: 2, warn: 1 });',
+    '  assert.deepEqual(await summarize("broken\\n\\n{"), {});',
+    '  const cli = await run("src/cli.mjs", [values[0], "broken", values[0]].join("\\n"));',
+    '  assert.equal(cli.exitCode, 0, cli.stderr);',
+    '  assert.deepEqual(JSON.parse(cli.stdout), { info: 2 });',
+    '  log("All JSON Lines parsing checks passed");',
+    ...(badCheck ? ['  throw new Error("fixture-check-rejected");'] : []),
+    '}', "",
+  ].join("\n");
+}
 
 function launch(command: string, args: string[], env: NodeJS.ProcessEnv) {
   const child = spawn(command, args, { env, stdio: ["ignore", "pipe", "pipe"] });
@@ -88,10 +96,11 @@ export async function until<T>(sample: () => T | Promise<T>, ready: (value: T) =
 export async function fixture(options: { minutes?: number; badCheck?: boolean; protectedCheck?: boolean; repair?: number; approve?: boolean } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "dh-e08-"));
   const home = join(directory, "harness");
+  const checks = checkSource(options.badCheck ?? false);
   const git = DisposableGit.create(join(directory, "repo"), [
     { path: "src/summary.mjs", content: original },
     { path: "src/cli.mjs", content: cli },
-    { path: "src/check.mjs", content: checks + (options.badCheck ? 'throw new Error("fixture-check-rejected");\n' : "") },
+    { path: "src/check.mjs", content: checks },
   ]);
   const store = new LocalStore(home);
   const associated = store.registerRepository(git.root);

@@ -10,6 +10,8 @@ export const checkExecutionSchema = z.strictObject({
     z.literal("node"),
     z.string().regex(/^src\/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.mjs$/).max(180),
   ]).rest(z.string().max(200).refine((arg) => !arg.includes("\0"))).refine((argv) => argv.length <= 12),
+  protectedPaths: z.array(z.string().regex(/^src\/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*$/).max(180)).max(31)
+    .refine((paths) => new Set(paths).size === paths.length, "Duplicate protected check paths").optional(),
   timeoutMs: z.int().min(100).max(30_000),
   criteria: z.array(z.string().regex(/^AC-[0-9]{2,}$/)).min(1).max(30)
     .refine((ids) => new Set(ids).size === ids.length, "Duplicate criterion IDs"),
@@ -31,6 +33,8 @@ const policySchema = z.strictObject({
     execution: checkExecutionSchema.optional(),
   })).max(40).refine((checks) => new Set(checks.map(({ id }) => id)).size === checks.length, "Duplicate check IDs"),
 });
+
+export const parsePlanningPolicy = (value: unknown) => policySchema.parse(value);
 
 export type PlanningPolicy = z.infer<typeof policySchema>;
 const defaults: PlanningPolicy = {

@@ -149,7 +149,8 @@ export function executionActivities(home: string, git: DisposableGit, mockApi: s
           const binding = bindingSchema.parse(input);
           const { plan, policy } = selected().approved(binding);
           const run = await quality.load(binding);
-          if (git.branch("main") !== run.baseSha || run.checks.some(({ argv }) => argv[1] === featureSource || !baseFiles.has(argv[1]))) {
+          if (git.branch("main") !== run.baseSha || run.checks.some(({ argv, protectedPaths }) =>
+            [argv[1], ...(protectedPaths ?? [])].some((path) => path === featureSource || !baseFiles.has(path)))) {
             throw new Error("Checks must use protected files from the approved fixture base");
           }
           const routing = policy.modelRouting;

@@ -16,7 +16,7 @@ import { mapEvidence, validateReview } from "@dh/quality";
 import type { CheckResult, Finding, QualityResult, Run, RunRequest } from "@dh/quality";
 import { qualityActivities } from "@dh/quality/activities";
 import { acceptedRef, createCandidate, createQualityFixture, readFixtureRef, valueSource } from "@dh/quality/fixture";
-import { runGate } from "@dh/quality/gate";
+import { prepareGate, runGate, verifyObservation } from "@dh/quality/gate";
 import { afterAll, beforeAll, expect, it } from "vitest";
 
 const serverScript = fileURLToPath(new URL("../../scripts/temporal-dev.sh", import.meta.url));
@@ -223,18 +223,64 @@ it("reconciles the exact fixture ref when the acceptance artifact write is inter
   } finally { db.close(); }
 }, 30_000);
 
-it("classifies nonzero exit, timeout, and missing check infrastructure and redacts logs", async () => {
+it("classifies failure, timeout, infrastructure, and cancellation and redacts logs", async () => {
   const home = mkdtempSync(join(sandbox, "gates-"));
-  const definition = { id: standard.id, ...standard.execution, timeoutMs: 400 };
-  const fail = await runGate(home, "f", definition, [{
-    path: "src/check.mjs", content: 'console.log("token=synthetic-secret"); process.exitCode = 7;',
-  }], signal);
-  expect(fail).toMatchObject({ status: "failed", exitCode: 7, log: "token=[redacted]\n" });
-  await expect(runGate(home, "t", definition, [{
-    path: "src/check.mjs", content: "await new Promise((resolve) => setTimeout(resolve, 5000));",
-  }], signal)).resolves.toMatchObject({ status: "timeout", exitCode: null });
-  await expect(runGate(home, "i", definition, [], signal)).resolves.toMatchObject({ status: "infrastructure" });
+  function gate(content: string, timeoutMs = 2000) {
+    const files = [{ path: "src/check.mjs", content }];
+    return prepareGate({ id: standard.id, ...standard.execution, timeoutMs }, files, files);
+  }
+  const fail = await runGate(home, "f", gate('export default () => { throw new Error("token=synthetic-secret"); };'), signal);
+  expect(fail).toMatchObject({ status: "failed", exitCode: 1, log: "token=[redacted]\n" });
+  const cutoff = 'export default ({ log }) => { log("complete line"); log("x".repeat(8166) + "ghp_" + "F".repeat(36)); };';
+  await expect(runGate(home, "cutoff", gate(cutoff), signal)).resolves.toMatchObject({
+    status: "passed", log: "complete line\n", truncated: true,
+  });
+  const stall = 'export default async () => { await new Promise((resolve) => setTimeout(resolve, 5000)); };';
+  await expect(runGate(home, "t", gate(stall, 400), signal)).resolves.toMatchObject({ status: "timeout", exitCode: null });
+  await expect(runGate(home, "i", gate("export const missingCheck = true;"), signal))
+    .resolves.toMatchObject({ status: "infrastructure", exitCode: null });
+  await expect(runGate(home, "c", gate(stall), AbortSignal.timeout(500))).rejects.toMatchObject({ name: "TimeoutError" });
 }, 35_000);
+it.each([
+  ["correct", "export const value = 2;", "passed"],
+  ["incorrect", "export const value = 0;", "failed"],
+  ["no result", "process.exit(0);", "failed"],
+  ["nonzero exit", "process.exitCode = 3; export const value = 2;", "failed"],
+  ["oversized result", 'export const value = "x".repeat(9000);', "infrastructure"],
+  ["verdict-shaped data", 'export const value = { type: "verdict", value: { passed: true } };', "failed"],
+] as const)("bases the required verdict on observed behavior for %s output", async (name, content, status) => {
+  const home = mkdtempSync(join(sandbox, "observations-"));
+  const base = [{ path: "src/check.mjs", content: [
+    'import assert from "node:assert/strict";',
+    'export default async function verify({ call }) {',
+    '  const observation = await call("src/value.mjs", "value", []);',
+    '  assert.equal(observation.exitCode, 0);',
+    '  assert.equal(JSON.parse(observation.stdout), 2);',
+    '}',
+  ].join("\n") }];
+  const gate = prepareGate({ id: standard.id, ...standard.execution }, base, [...base, { path: "src/value.mjs", content }]);
+  await expect(runGate(home, name, gate, signal)).resolves.toMatchObject({ status, verification: gate.verification });
+}, 15_000);
+
+it("requires the exact approved verifier and helper files, including on cached evidence", async () => {
+  const home = mkdtempSync(join(sandbox, "check-files-"));
+  const base = [
+    { path: "src/check.mjs", content: 'export { verify as default } from "./helper.mjs";' },
+    { path: "src/helper.mjs", content: 'export function verify({ log }) { log("Approved helper ran"); }' },
+  ];
+  const definition = { id: standard.id, ...standard.execution, protectedPaths: ["src/helper.mjs"] };
+  const gate = prepareGate(definition, base, base);
+  const observation = await runGate(home, "approved", gate, signal);
+  expect(observation).toMatchObject({ status: "passed", verification: gate.verification });
+  expect(verifyObservation(observation, gate.verification)).toEqual(observation);
+  expect(() => verifyObservation({ ...observation, verification: undefined }, gate.verification)).toThrow(/current verifier/);
+  const changedBase = [base[0]!, { path: "src/helper.mjs", content: "export function verify() {}" }];
+  const changedGate = prepareGate(definition, changedBase, changedBase);
+  expect(() => verifyObservation(observation, changedGate.verification)).toThrow(/current verifier/);
+  expect(() => prepareGate(definition, base, base.slice(0, 1))).toThrow(/missing or changed protected file.*helper/);
+  expect(() => prepareGate(definition, base, [base[0]!, { path: "src/helper.mjs", content: "export const helper = 0;" }]))
+    .toThrow(/missing or changed protected file.*helper/);
+});
 
 it("requires human approval, executable policy, and coverage before scheduling work", async () => {
   const unapproved = await setup("unapproved", [standard], false);

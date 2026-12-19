@@ -55,11 +55,16 @@ function reachable(host, port) {
 async function probe(input) {
   let imageWritable = true;
   try { writeFileSync("/opt/dh/probe", "probe"); } catch { imageWritable = false; }
+  const activeInterfaces = readdirSync("/sys/class/net").filter((name) => {
+    const flags = `/sys/class/net/${name}/flags`;
+    return existsSync(flags) && (Number(readFileSync(flags, "utf8").trim()) & 1) !== 0;
+  }).sort();
   frame("probe", {
     uid: process.getuid(),
     imageWritable,
     visibleCanaries: input.hostPaths.filter((path) => existsSync(path)),
     dockerSocket: existsSync("/var/run/docker.sock"),
+    activeInterfaces,
     hostReachable: await reachable("host.docker.internal", 80),
     externalRoute: await reachable("192.0.2.1", 80),
   });
@@ -77,44 +82,70 @@ function materialize(files, empty = false) {
   }
 }
 
-async function check(input) {
+async function verify(input, lines) {
   materialize(input.files);
   const [engine, script, ...args] = input.argv;
-  if (engine !== "node" || !validPath(script) || !script.endsWith(".mjs")
-    || !Number.isInteger(input.timeoutMs) || input.timeoutMs < 100 || input.timeoutMs > 30_000) {
+  if (engine !== "node" || !validPath(script) || !script.endsWith(".mjs")) {
     throw new Error("Invalid quality command");
   }
-  const path = join(root, script);
-  // A missing executable entry point is infrastructure failure, not a test verdict.
-  if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) {
-    frame("check", { status: "infrastructure", exitCode: null, log: "", truncated: false });
-    return;
+  const { default: check } = await import(join(root, script));
+  if (typeof check !== "function") throw new Error("Approved verifier must export a check function");
+  let waiting = false;
+  async function request(value) {
+    if (waiting) throw new Error("Verifier calls must run sequentially");
+    waiting = true;
+    try {
+      frame("observation", value);
+      const next = await lines.next();
+      if (next.done) throw new Error("Missing host observation");
+      return JSON.parse(next.value);
+    } finally { waiting = false; }
   }
-  const runtime = { cwd: root, env: { HOME: privateHome, PATH: "/usr/local/bin:/usr/bin:/bin" } };
-  const child = spawn("/usr/local/bin/node", [path, ...args], { ...runtime, stdio: ["ignore", "pipe", "pipe"] });
+
   const chunks = [];
   let used = 0;
   let truncated = false;
-  let timedOut = false;
-  for (const stream of [child.stdout, child.stderr]) {
-    stream.on("data", (chunk) => {
-      const remaining = Math.max(0, 8192 - used);
-      if (chunk.length > remaining) truncated = true;
-      if (remaining) {
-        const kept = chunk.subarray(0, remaining);
-        chunks.push(kept);
-        used += kept.length;
-      }
-    });
-  }
-  const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, input.timeoutMs);
+  const log = (message) => {
+    const bytes = Buffer.from(`${message}\n`);
+    const kept = bytes.subarray(0, 8192 - used);
+    if (kept.length < bytes.length) truncated = true;
+    if (kept.length) chunks.push(kept);
+    used += kept.length;
+  };
+  let passed = false;
   try {
-    const [code] = await once(child, "close");
-    frame("check", {
-      status: timedOut ? "timeout" : code === null ? "infrastructure" : code === 0 ? "passed" : "failed",
-      exitCode: code, log: Buffer.concat(chunks).toString("utf8"), truncated,
+    await check({
+      args, log,
+      read: (path) => request({ kind: "read", path }),
+      run: (path, stdin) => request({ kind: "script", path, stdin }),
+      call: (path, name, args) => request({ kind: "export", path, name, args }),
     });
-  } finally { clearTimeout(timer); }
+    passed = true;
+  } catch (error) {
+    log(error instanceof Error ? error.message : "Required check failed");
+  }
+  frame("verdict", { passed, log: Buffer.concat(chunks).toString("utf8"), truncated });
+  process.exitCode = passed ? 0 : 1;
+}
+
+async function runCandidate(input) {
+  materialize(input.files);
+  const { path, kind } = input.request;
+  if (!validPath(path) || !path.endsWith(".mjs")) throw new Error("Invalid candidate entry point");
+  const entry = join(root, path);
+  process.chdir(root);
+  if (kind === "export") {
+    const module = await import(entry);
+    const exported = module[input.request.name];
+    const result = typeof exported === "function" ? await exported(...input.request.args) : exported;
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+  } else if (kind === "script") {
+    const child = spawn("/usr/local/bin/node", [entry], { stdio: ["pipe", "inherit", "inherit"] });
+    child.stdin.on("error", () => {});
+    child.stdin.end(input.request.stdin);
+    const [code] = await once(child, "close");
+    process.exitCode = code ?? 1;
+  } else throw new Error("Invalid candidate call");
 }
 
 async function execute(input, architect, stdin) {
@@ -164,27 +195,29 @@ async function execute(input, architect, stdin) {
 }
 
 try {
-  if (process.argv[2] === "relay") {
+  const mode = process.argv[2];
+  if (mode === "relay" || mode === "verify") {
     const reader = createInterface({ input: process.stdin, crlfDelay: Infinity });
     const lines = reader[Symbol.asyncIterator]();
     try {
       const first = await lines.next();
       if (first.done || Buffer.byteLength(first.value) > 512 * 1024) throw new Error("Invalid relay input");
       const input = JSON.parse(first.value);
-      setTimeout(() => process.exit(124), Math.min(input.timeoutMs + 2_000, 62_000)).unref();
-      await execute(input, input.relay.empty, lines);
+      if (mode === "verify") await verify(input, lines);
+      else {
+        setTimeout(() => process.exit(124), Math.min(input.timeoutMs + 2_000, 62_000)).unref();
+        await execute(input, input.relay.empty, lines);
+      }
     } finally {
       reader.close();
       process.stdin.destroy();
     }
   } else {
     const input = await readInput();
-    if (process.argv[2] === "probe") await probe(input);
-    else if (process.argv[2] === "check") {
-      setTimeout(() => process.exit(124), 35_000).unref();
-      await check(input);
-    } else {
-      const architect = process.argv[2] === "architect" || process.argv[2] === "reviewer";
+    if (mode === "probe") await probe(input);
+    else if (mode === "candidate") await runCandidate(input);
+    else {
+      const architect = mode === "architect" || mode === "reviewer";
       if (architect) setTimeout(() => process.exit(124), 30_000).unref();
       await execute(input, architect);
     }

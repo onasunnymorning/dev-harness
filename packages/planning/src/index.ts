@@ -30,7 +30,7 @@ export const answersSchema = draftSchema.partial().extend({
 export type Draft = z.infer<typeof draftSchema>;
 export type Answers = z.infer<typeof answersSchema>;
 export type { PublishedPlan };
-export { checkExecutionSchema } from "./policy.js";
+export { checkExecutionSchema, parsePlanningPolicy } from "./policy.js";
 export type { PlanningPolicy } from "./policy.js";
 export { modelRoles, modelRoutingSchema } from "./models.js";
 export type { ModelRoute, ModelRouting } from "./models.js";

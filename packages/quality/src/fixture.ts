@@ -54,10 +54,14 @@ export function createQualityFixture(path: string): Fixture {
   const baseSha = commit(root, [
     { path: sourcePath, content: valueSource(0) },
     { path: checkPath, content: [
-      'import { value } from "./value.mjs";',
-      'if (process.argv[2] === "stall") await new Promise((resolve) => setTimeout(resolve, 10000));',
-      'if (value < 2) { console.error("Fixture value is below 2"); process.exitCode = 1; }',
-      'else console.log("Fixture value check passed");', "",
+      'import assert from "node:assert/strict";',
+      'export default async function check({ args, call, log }) {',
+      '  if (args[0] === "stall") await new Promise((resolve) => setTimeout(resolve, 10000));',
+      '  const result = await call("src/value.mjs", "value", []);',
+      '  assert.equal(result.exitCode, 0, result.stderr);',
+      '  const value = JSON.parse(result.stdout);',
+      '  assert.ok(typeof value === "number" && value >= 2, "Fixture value is below 2");',
+      '  log("Fixture value check passed");', '}', "",
     ].join("\n") },
   ], "E05 disposable base");
   git(root, ["update-ref", baseRef, baseSha]);
@@ -85,7 +89,11 @@ export function readSource(fixture: Fixture, sha: string): SourceFile[] {
   return tree.map((entry) => {
     const result = /^100644 blob ([a-f0-9]{40})\t([^\0]+)$/.exec(entry);
     if (!result?.[1] || !result[2] || !safeSource.test(result[2])) throw new Error("Unexpected fixture tree entry");
-    return { path: result[2], content: git(fixture.root, ["cat-file", "blob", result[1]]) };
+    const content = git(fixture.root, ["cat-file", "blob", result[1]]);
+    if (createHash("sha1").update(`blob ${Buffer.byteLength(content)}\0`).update(content).digest("hex") !== result[1]) {
+      throw new Error("Fixture snapshot file must be valid UTF-8");
+    }
+    return { path: result[2], content };
   });
 }
 

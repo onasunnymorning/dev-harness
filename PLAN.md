@@ -240,6 +240,22 @@ local inference. See [README.md](README.md) and ADRs
 [0016](docs/decisions/0016-reported-feature-workflow.md) and
 [0017](docs/decisions/0017-execution-reports-and-inbox.md).
 
+#### PR #1 quality-gate follow-up
+
+- [x] Run approved assertions separately from candidate code and require a verified container exit and completed verdict.
+- [x] Protect approved check files and declared helpers at work-item acceptance, integration, and merge approval.
+- [x] Bind passing evidence to the exact revision, verifier version, and check-file digests. Reject stale evidence for new acceptance and merge operations.
+
+Verification passed locally across E01–E08, with 75 tests including the final
+E05/E06 rerun. The regressions cover wrong, missing, oversized, and verdict-shaped
+candidate output, timeouts and cancellation, changed check files, invalid UTF-8,
+evidence reuse across worker restart, and rejection of old or mismatched merge
+evidence. Docker reported `none` networking with loopback as the only active
+interface. The live suites used project-local Ollama and the simulated merge
+used a disposable repository and mock GitHub API. See
+[ADR 0018](docs/decisions/0018-isolated-quality-verifier.md). This follow-up is
+ready for review.
+
 ## 12. Acceptance tests
 | ID | Scenario | Expected result |
 |---|---|---|

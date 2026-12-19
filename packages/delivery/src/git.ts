@@ -55,13 +55,16 @@ export class DisposableGit {
     const baseSha = initial.checkpoint(undefined, files ?? [{
       path: "src/check.mjs",
       content: [
-        'import { readFileSync } from "node:fs";',
-        "const paths = process.argv.slice(2);",
-        'if (!paths.length) throw new Error("No approved criterion source paths");',
-        'for (const path of paths) if (!readFileSync(path, "utf8").includes("export const value ="))',
-        '  throw new Error("Fixture criterion missing: " + path);',
-        'console.log("Integrated fixture checks passed: " + paths.length);', "",
+        'import { hasValue } from "./check-helper.mjs";',
+        'export default async function check({ args: paths, read, log }) {',
+        '  if (!paths.length) throw new Error("No approved criterion source paths");',
+        '  for (const path of paths) if (!hasValue(await read(path)))',
+        '    throw new Error("Fixture criterion missing: " + path);',
+        '  log("Integrated fixture checks passed: " + paths.length);', '}', "",
       ].join("\n"),
+    }, {
+      path: "src/check-helper.mjs",
+      content: 'export const hasValue = (source) => source?.includes("export const value =");\n',
     }], "E06 disposable base");
     command(root, ["update-ref", ref(base), baseSha, zero]);
     writeFileSync(join(root, marker), JSON.stringify({ id: initial.id, baseSha }), { flag: "wx", mode: 0o600 });
@@ -160,7 +163,12 @@ export class DisposableGit {
         throw new Error("Unsupported fixture snapshot file");
       }
       const content = command(this.root, ["cat-file", "blob", matched[1]]);
-      bytes += Buffer.byteLength(content);
+      const size = Buffer.byteLength(content);
+      // Check the UTF-8 round trip against the committed Git blob, before hashing check evidence.
+      if (createHash("sha1").update(`blob ${size}\0`).update(content).digest("hex") !== matched[1]) {
+        throw new Error("Fixture snapshot file must be valid UTF-8");
+      }
+      bytes += size;
       if (bytes > 65_536 || content.includes("\0")) throw new Error("Fixture snapshot is not bounded text");
       return { path: matched[2], content };
     });

@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { Planning } from "@dh/planning";
-import { runGate } from "@dh/quality/gate";
+import { Planning, parsePlanningPolicy } from "@dh/planning";
+import type { PlanningPolicy } from "@dh/planning";
+import { prepareGate, runGate, verifyObservation } from "@dh/quality/gate";
 import type { Observation } from "@dh/quality/gate";
 import { LocalStore } from "@dh/storage";
 import { z } from "zod";
@@ -39,6 +40,13 @@ function bindingOf({ featureId, revision, planHash, policyHash }: Binding): Bind
 
 function prefix(binding: Binding) { return `e06-v${binding.revision}`; }
 
+function requiredChecks(policy: PlanningPolicy) {
+  return policy.requiredChecks.map(({ id, execution }) => {
+    if (!execution) throw new OperationBlocked(`Required check ${id} has no approved executable definition`);
+    return { id, ...execution };
+  });
+}
+
 export function deliveryActivities(home: string, git: DisposableGit, apiUrl: string, holdAfterBranch = false) {
   const prs = new GitHubFixturePullRequests(home, apiUrl);
   const merges = new SimulatedMerge(home, apiUrl);
@@ -73,6 +81,7 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
   }
   function validateCheckpoint(
     binding: Binding, reference: DeliveryRequest["checkpoints"][number], criteria: string[],
+    definitions: ReturnType<typeof requiredChecks>, base: ReturnType<DisposableGit["snapshot"]>,
   ): string {
     const record = reviewedCheckpoint.parse(read(binding, reference));
     const { sha } = record.binding;
@@ -80,17 +89,23 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
       || !same(record.criteria.map(({ criterionId }) => criterionId).sort(), [...criteria].sort())) {
       throw new OperationBlocked("Work item checkpoint does not match the approved delivery");
     }
+    const files = git.snapshot(sha);
+    const checks = new Map(definitions.map((check) => [check.id, prepareGate(check, base, files).verification]));
     for (const criterion of record.criteria) {
       const review = read<{ binding: unknown; review?: { reviewedSha: string }; unresolved?: unknown[] }>(binding, criterion.review);
       if (!same(review.binding, record.binding) || review.review?.reviewedSha !== sha || review.unresolved?.length !== 0) {
         throw new OperationBlocked("Work item lacks clear review evidence on its checkpoint");
       }
+      const required = new Set(definitions.filter((check) => check.criteria.includes(criterion.criterionId)).map(({ id }) => id));
       for (const pointer of criterion.checks) {
-        const check = read<{ binding: unknown; observation?: { status: string } }>(binding, pointer);
-        if (!same(check.binding, record.binding) || check.observation?.status !== "passed") {
+        const check = read<{ binding: unknown; checkId: string; observation?: unknown }>(binding, pointer);
+        const verification = checks.get(check.checkId);
+        if (!same(check.binding, record.binding) || !verification || !required.delete(check.checkId)
+          || verifyObservation(check.observation, verification).status !== "passed") {
           throw new OperationBlocked("Work item lacks passing check evidence on its checkpoint");
         }
       }
+      if (required.size) throw new OperationBlocked("Work item lacks complete required check evidence");
     }
     return sha;
   }
@@ -116,14 +131,12 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
         const { plan, policy } = approved(binding);
         if (plan.repository.id !== git.id || plan.repository.baseBranch !== "main" || plan.repository.baseSha !== git.baseSha
           || git.branch("main") !== git.baseSha) throw new OperationBlocked("Delivery requires the approved disposable fixture and base");
-        const definitions = policy.requiredChecks.map(({ id, execution }) => {
-          if (!execution) throw new OperationBlocked(`Required check ${id} has no approved executable definition`);
-          return { id, ...execution };
-        });
+        const definitions = requiredChecks(policy);
         if (!definitions.length || plan.acceptanceCriteria.some(({ id }) => !definitions.some((check) => check.criteria.includes(id)))) {
           throw new OperationBlocked("Integration requires approved executable coverage for every criterion");
         }
         const ordered = orderItems(plan);
+        const base = git.snapshot(git.baseSha);
         const byId = new Map(request.checkpoints.map((checkpoint) => [checkpoint.itemId, checkpoint]));
         if (byId.size !== ordered.length || byId.size !== request.checkpoints.length) {
           throw new OperationBlocked("Exactly one reviewed checkpoint is required for each work item");
@@ -132,7 +145,7 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
         for (const item of ordered) {
           const checkpoint = byId.get(item.id);
           if (!checkpoint) throw new OperationBlocked("Missing work item checkpoint");
-          const sha = validateCheckpoint(binding, checkpoint, item.criteria);
+          const sha = validateCheckpoint(binding, checkpoint, item.criteria, definitions, base);
           const parents = git.parents(sha);
           const parent = parents[0];
           const prereqs = item.dependsOn.map((id) => heads.get(id)!);
@@ -181,15 +194,17 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
         const final = branchFor(binding, "integration");
         const files = git.snapshot(integrationSha);
         for (const check of definitions) {
+          const gate = prepareGate(check, base, files);
           const name = `integration-${check.id}`;
           const expected = { binding, baseSha: git.baseSha, integrationSha, checkId: check.id };
           const stored = withStore((store) => store.getArtifact(binding.featureId, `${prefix(binding)}-${name}.json`));
           if (stored) {
-            const saved = JSON.parse(stored.content.toString()) as { expected: unknown; observation: Observation };
+            const saved = JSON.parse(stored.content.toString()) as { expected: unknown; observation: unknown };
             if (!same(saved.expected, expected)) throw new OperationBlocked("Integration check belongs to a different revision");
-            checks.push({ artifact: stored.artifact.name, sha256: stored.artifact.sha256, id: check.id, status: saved.observation.status });
+            const observation = verifyObservation(saved.observation, gate.verification);
+            checks.push({ artifact: stored.artifact.name, sha256: stored.artifact.sha256, id: check.id, status: observation.status });
           } else {
-            const observation = await runGate(home, `${binding.featureId}/v${binding.revision}/${name}`, check, files, signal);
+            const observation = await runGate(home, `${binding.featureId}/v${binding.revision}/${name}`, gate, signal);
             checks.push({ ...save(binding, name, { expected, observation }), id: check.id, status: observation.status });
           }
         }
@@ -231,11 +246,20 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
           || !same(report.checkpoints, request.checkpoints) || !same(report.components, delivery.components)) {
           throw new OperationBlocked("Integration report does not match the approved delivery");
         }
-        const ids = report.checks.map(({ id }) => id);
+        // The approved snapshot stays available when recovering a merge that already advanced main.
+        const policy = read<unknown>(binding, { artifact: `plan-v${binding.revision}-policy.json`, sha256: binding.policyHash });
+        const definitions = requiredChecks(parsePlanningPolicy(policy));
+        const ids = definitions.map(({ id }) => id);
+        if (!ids.length || !same(report.checks.map(({ id }) => id), ids) || report.baseSha !== git.baseSha) {
+          throw new OperationBlocked("Integration evidence does not include every approved check on the approved base");
+        }
+        const base = git.snapshot(report.baseSha);
+        const files = git.snapshot(report.integrationSha);
+        const verified = new Map(definitions.map((check) => [check.id, prepareGate(check, base, files).verification]));
         for (const check of report.checks) {
-          const record = read<{ expected: unknown; observation: Observation }>(binding, check);
+          const record = read<{ expected: unknown; observation: unknown }>(binding, check);
           if (!same(record.expected, { binding, baseSha: report.baseSha, integrationSha: report.integrationSha, checkId: check.id })
-            || check.status !== "passed" || record.observation.status !== "passed") {
+            || check.status !== "passed" || verifyObservation(record.observation, verified.get(check.id)!).status !== "passed") {
             throw new OperationBlocked("Integration checks do not match the approved head and base");
           }
         }
