@@ -14,6 +14,27 @@ pnpm install --frozen-lockfile
 pnpm build
 ```
 
+## Local approval identity and trust boundary
+
+Run the CLI, worker and local Temporal server under one trusted operating
+system account. The harness uses the account's username for plan approval.
+Merge approvals and decisions to retry, replan or cancel must match that
+plan approver exactly, including case. Supported names use 1–100 ASCII
+letters, digits or the characters `@`, `.`, `_` and `-`.
+
+The workflow checks submissions even when a client contacts Temporal
+directly. A rejected submission leaves the pending gate open. To continue,
+use the approving account and the current evidence. If that identity cannot
+be verified, preserve the old records and start a fresh plan revision under
+the intended account.
+
+**A username alone cannot authenticate a caller.** A process with access to
+Temporal can claim the same name. Keep the server on loopback, restrict
+access to the machine, worker, queues and harness data, and keep agents
+away from Temporal, credentials and approval storage. Use this setup only
+where local users and processes with that access are trusted. Multi-user
+authorization is outside the MVP. See [ADR 0028](docs/decisions/0028-local-approval-identity.md).
+
 ## Register a local repository
 
 ```sh
@@ -75,7 +96,7 @@ Approve the plan. After the repair limit is reached, the demo displays the reaso
 - Type `replan` to close this execution as `REPLAN_REQUIRED`. Continuing the feature requires a new plan revision and fresh approval.
 - Type `cancel` to end this execution as `CANCELLED` and keep the checkpoints.
 
-Both choices end the demo with exit code 1 because simulated delivery did not complete. The demo uses the local username for approvals and decisions. E02 trusts a single local user and checks that the supplied decision actor matches the plan approver. The report (`v1-blocked.json`) and the timestamped decision in `v1-replan_required.json` or `v1-cancelled.json` are separate immutable artifacts. An unexpected failure after bounded retries fails the Temporal execution.
+Both choices end the demo with exit code 1 because simulated delivery did not complete. The demo checks the [local approval identity](#local-approval-identity-and-trust-boundary) at both approval gates and when resolving a block. The report (`v1-blocked.json`) and the timestamped decision in `v1-replan_required.json` or `v1-cancelled.json` are separate immutable artifacts. An unexpected failure after bounded retries fails the Temporal execution.
 
 Evidence remains under `harness/` inside the printed fixture directory. The demo uses a new bare Git repository and a dedicated task queue for each run. The worker accepts only an E02 fixture and a loopback Temporal address.
 
@@ -172,6 +193,27 @@ Delivery looks for existing PRs by source branch across all states. If a stacked
 After integration checks pass, the harness marks the final PR ready for review and verifies its state before requesting merge approval. Component PRs stay drafts. Passing CI does not change draft status. Returning the final PR to draft blocks merge. If an older pending report recorded a draft, approve a new plan revision to generate fresh evidence. See [ADR 0026](docs/decisions/0026-pull-request-readiness.md).
 
 The fixture worker is `pnpm e06:worker <harness-home> <fixture-directory> <mock-api-url> <task-queue> [127.0.0.1:port]`. Its adapter accepts only a loopback HTTP endpoint. The mock uses Git compare-and-set to simulate updating its protected base. The completion record distinguishes the final PR from components incorporated into it. Running the suite requires no GitHub credentials or live repository.
+
+### Temporary delivery failures
+
+E06 and E08 automatically retry temporary PR, CI and merge receipt read
+failures and SQLite lock contention. Each delivery or simulated merge
+step gets **three attempts total**, including the first. The wait counts
+toward E08's active-time budget. No decision is needed while a retry is
+pending. A failed check, changed approval or PR target, or permission
+error still stops the step immediately.
+
+If retries run out, inspect the reason and retained evidence in the
+blocked report. In E08, use `pnpm dh report FEAT-001` to see the affected
+operation and available choices. Verify service availability and reconcile
+any outstanding write before replanning. If the harness cannot store the
+block, the workflow fails and the last durable report remains available.
+
+Recovery looks for the result of any submitted write. An unresolved
+submission prevents another PR creation, readiness change or merge.
+Only a confirmed rejection before a simulated merge write can offer one
+operator-authorized merge retry. See [ADR 0029](docs/decisions/0029-bounded-delivery-retries.md)
+and [ADR 0021](docs/decisions/0021-confirmed-merge-retry.md).
 
 ## Verify E07 model routing
 

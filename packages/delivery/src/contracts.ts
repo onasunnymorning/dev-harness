@@ -1,6 +1,9 @@
 import { z } from "zod";
-import { approvalSchema, assertDeliveryStrategy } from "@dh/contracts";
+import { approvalSchema, assertActor, assertDeliveryStrategy } from "@dh/contracts";
 import type { Approval, Plan } from "@dh/contracts";
+
+export const deliveryEvidenceFailure = "DeliveryEvidenceFailure";
+export const deliveryRetry = { maximumAttempts: 3, maximumInterval: "3 seconds" } as const;
 
 export const oid = z.string().regex(/^[a-f0-9]{40}$/);
 export const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -33,7 +36,7 @@ export type Pull = {
 export type PullSpec = { head: string; base: string; headSha: string; baseSha: string; title: string };
 export type Component = { itemId: string; sha: string; pull?: Pull; lineage: "checkpointed" | "incorporated" };
 export type Delivery = Evidence & {
-  pull: Pull; components: Component[]; report: ArtifactRef;
+  pull: Pull; components: Component[]; report: ArtifactRef; planApprover: string;
 };
 export type DeliveryStatus =
   | { phase: "DELIVERING" }
@@ -45,7 +48,7 @@ export type Receipt = { operation: string; headSha: string; baseSha: string; evi
 export const deliveryStatusQuery = "deliveryStatus";
 export const deliveryApprovalUpdate = "approveDeliveryMerge";
 
-export function assertDeliveryApproval(binding: Binding, delivery: Evidence, approval: unknown): MergeApproval {
+export function parseDeliveryApproval(binding: Binding, delivery: Evidence, approval: unknown): MergeApproval {
   const parsed = approvalSchema.safeParse(approval);
   const record = parsed.success ? parsed.data : undefined;
   if (record?.kind !== "merge" || record.featureId !== binding.featureId || record.planRevision !== binding.revision
@@ -53,6 +56,12 @@ export function assertDeliveryApproval(binding: Binding, delivery: Evidence, app
     || record.integrationSha !== delivery.integrationSha || record.evidenceHash !== delivery.evidenceHash) {
     throw new Error("Approval does not match the exact pending integration");
   }
+  return record;
+}
+
+export function assertDeliveryApproval(binding: Binding, delivery: Delivery, approval: unknown): MergeApproval {
+  const record = parseDeliveryApproval(binding, delivery, approval);
+  assertActor(record.actor, delivery.planApprover);
   return record;
 }
 

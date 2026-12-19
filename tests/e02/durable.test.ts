@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -127,7 +127,7 @@ function start() {
 
 function approval(current: FeatureStatus): PlanApproval {
   if (!current.binding) throw new Error("Expected approval binding");
-  return { ...current.binding, schemaVersion: 1, kind: "plan", actor: "fixture owner", approvedAt };
+  return { ...current.binding, schemaVersion: 1, kind: "plan", actor: userInfo().username, approvedAt };
 }
 
 function merge(current: FeatureStatus): MergeApproval {
@@ -137,7 +137,7 @@ function merge(current: FeatureStatus): MergeApproval {
 
 function decision(current: FeatureStatus, choice: FeatureDecision["choice"]): FeatureDecision {
   if (!current.binding || !current.report) throw new Error("Expected pending decision evidence");
-  return { ...current.binding, report: current.report, actor: "fixture owner", choice };
+  return { ...current.binding, report: current.report, actor: userInfo().username, choice };
 }
 
 function artifact(name: string): string | undefined {
@@ -194,6 +194,11 @@ it("blocks both gates, reconciles a killed worker, and replays history after ser
   const first = await start();
   const pending = await status("AWAITING_PLAN_APPROVAL", first);
   const valid = approval(pending);
+  const other = valid.actor === "alice" ? "bob" : "alice";
+  await expect(first.executeUpdate(approvePlan, { args: [{ ...valid, actor: other }] }))
+    .rejects.toMatchObject({ cause: { message: expect.stringContaining("plan approver") } });
+  expect(artifact("plan-approval.json")).toBeUndefined();
+  expect(await first.query(featureStatus)).toEqual(pending);
   await expect(first.executeUpdate(approveMerge, { args: [{
     ...valid, kind: "merge", baseSha: fixture.baseSha,
     integrationSha: fixture.baseSha, evidenceHash: "a".repeat(64),
@@ -239,6 +244,10 @@ it("blocks both gates, reconciles a killed worker, and replays history after ser
   expect(restartedWorker.output()).not.toContain("fixture mock started");
 
   const approved = merge(reviewed);
+  await expect(recovered.executeUpdate(approveMerge, { args: [{ ...approved, actor: other }] }))
+    .rejects.toMatchObject({ cause: { message: expect.stringContaining("plan approver") } });
+  expect(await recovered.query(featureStatus)).toEqual(reviewed);
+  expect(artifact("simulated-completion.json")).toBeUndefined();
   for (const mismatch of [
     { ...approved, integrationSha: fixture.baseSha },
     { ...approved, baseSha: head },

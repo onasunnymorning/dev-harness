@@ -16,6 +16,12 @@ export function operationKey(binding: Binding, name: string): string {
 
 export class OperationBlocked extends Error {}
 
+// A synchronous wait for the default five seconds would miss the three-second
+// heartbeat. Let Temporal own the longer waits between attempts.
+export function deliveryStore(home: string): LocalStore {
+  return new LocalStore(home, { busyTimeoutMs: 250 });
+}
+
 type WriteAttempt = 1 | 2;
 type WriteRejection = { status: 403 | 409 };
 const rejectionSchema = z.strictObject({
@@ -42,7 +48,8 @@ export async function reconcileWrite<T>(
   const directory = join(realpathSync(home), "delivery-locks");
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const lock = new DatabaseSync(join(directory, `${operation}.sqlite`), { timeout: 0 });
-  const store = new LocalStore(home);
+  let store: LocalStore;
+  try { store = deliveryStore(home); } catch (error) { lock.close(); throw error; }
   const prefix = `e06-${operation}`;
   const name = `${prefix}-intent.json`;
   const bytes = Buffer.from(JSON.stringify(intent) + "\n");
@@ -94,17 +101,20 @@ export async function reconcileWrite<T>(
       signal.throwIfAborted();
       // A crash after this point is ambiguous, even if the HTTP request was never sent.
       const dispatch = store.putArtifact(featureId, attempt === 1 ? name : retryName, retryBytes ?? bytes);
+      let rejected: void | WriteRejection;
       try {
-        const rejected = await actions.write(attempt);
-        if (rejected) {
-          const receipt = store.putArtifact(featureId, `${prefix}-rejection-${attempt}.json`, Buffer.from(JSON.stringify({
-            operation, attempt, intentSha256: dispatch.sha256, status: rejected.status,
-          }) + "\n"));
-          throw new WriteRejected(attempt, { artifact: receipt.name, sha256: receipt.sha256 }, rejected.status);
-        }
+        rejected = await actions.write(attempt);
       } catch (error) {
         signal.throwIfAborted();
         if (error instanceof OperationBlocked) throw error;
+        // The write may have succeeded. Only observation can establish its outcome.
+        rejected = undefined;
+      }
+      if (rejected) {
+        const receipt = store.putArtifact(featureId, `${prefix}-rejection-${attempt}.json`, Buffer.from(JSON.stringify({
+          operation, attempt, intentSha256: dispatch.sha256, status: rejected.status,
+        }) + "\n"));
+        throw new WriteRejected(attempt, { artifact: receipt.name, sha256: receipt.sha256 }, rejected.status);
       }
     }
     for (let read = 0; read < 4; read++) {

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { userInfo } from "node:os";
-import { featureIdSchema, planApprovalSchema, planSchema } from "@dh/contracts";
+import { actorSchema, assertActor, featureIdSchema, planApprovalSchema, planSchema } from "@dh/contracts";
 import { assertPlanApproval, canonicalizePlan } from "@dh/contracts/canonical";
 import type { Feature, Plan } from "@dh/contracts";
 import type { PlanningArchitect } from "@dh/agents/architect";
@@ -222,6 +222,7 @@ export class Planning {
 
   approve(id: string, expected: PublishedPlan): PlanApproval {
     const preview = this.show(id, expected.revision);
+    const actor = actorSchema.parse(userInfo().username);
     const { plan } = preview;
     const { repository } = this.registered(id);
     const approval = this.store.approvePublishedPlan(id, expected, () => {
@@ -233,18 +234,21 @@ export class Planning {
       assertPolicy(plan, policy.policy);
     }, () => planApprovalSchema.parse({
       schemaVersion: 1, kind: "plan", featureId: id, planRevision: expected.revision,
-      planHash: expected.planHash, actor: userInfo().username, approvedAt: new Date().toISOString(),
+      planHash: expected.planHash, actor, approvedAt: new Date().toISOString(),
     }));
     assertPlanApproval(plan, approval);
+    assertActor(approval.actor, actor);
     return approval;
   }
 
-  approvedForExecution(id: string, expected: PublishedPlan): { plan: Plan; policy: PlanningPolicy } {
+  approvedForExecution(id: string, expected: PublishedPlan): { plan: Plan; policy: PlanningPolicy; approval: PlanApproval } {
     const preview = this.show(id, expected.revision);
     const { plan, approval } = preview;
     if (!approval || preview.superseded || preview.planHash !== expected.planHash || preview.policyHash !== expected.policyHash) {
       throw new ExecutionApprovalError("approval-invalid");
     }
+    try { assertActor(approval.actor, userInfo().username); }
+    catch { throw new ExecutionApprovalError("approval-invalid"); }
     const current = readPolicy(this.home);
     if (current.hash !== preview.policyHash) throw new ExecutionApprovalError("policy-changed");
     const { repository } = this.registered(id);
@@ -252,7 +256,7 @@ export class Planning {
       throw new ExecutionApprovalError("base-changed");
     }
     assertPolicy(plan, current.policy);
-    return { plan, policy: current.policy };
+    return { plan, policy: current.policy, approval };
   }
 }
 

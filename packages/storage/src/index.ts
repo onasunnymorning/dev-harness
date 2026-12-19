@@ -84,13 +84,13 @@ export class LocalStore {
   private readonly db: DatabaseSync;
   private readonly blobs: string;
 
-  constructor(homePath = harnessHome()) {
+  constructor(homePath = harnessHome(), options: { busyTimeoutMs?: number } = {}) {
     if (!isAbsolute(homePath)) throw new Error("Storage path must be absolute");
     const data = join(homePath, "data");
     this.blobs = join(homePath, "artifacts", "blobs");
     mkdirSync(data, { recursive: true, mode: 0o700 });
     mkdirSync(this.blobs, { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(join(data, "metadata.sqlite"), { timeout: 5_000 });
+    this.db = new DatabaseSync(join(data, "metadata.sqlite"), { timeout: options.busyTimeoutMs ?? 5_000 });
     try {
       this.initialize();
     } catch (error) {

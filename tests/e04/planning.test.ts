@@ -1,7 +1,7 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
@@ -221,6 +221,22 @@ it.each([false, true])("keeps an incompatible historical plan readable and requi
   planning.approve(featureId, corrected);
   expect(planning.approvedForExecution(featureId, corrected).plan).toEqual(corrected.plan);
   expect(planning.show(featureId, 1)).toEqual({ ...view, superseded: true });
+});
+
+it("keeps a different plan approver's record readable without authorizing local execution", async () => {
+  const other = userInfo().username === "alice" ? "bob" : "alice";
+  const binding = publishLegacyPlan(store, planning.openSession(featureId), draft, true, other);
+  const prior = store.getArtifact(featureId, "plan-v1-approval.json");
+  expect(planning.show(featureId).approval?.actor).toBe(other);
+  expect(() => planning.approve(featureId, binding)).toThrow(/plan approver/);
+  expect(() => planning.approvedForExecution(featureId, binding)).toThrow(/approved plan/);
+  const run = command(["run", featureId, "--task-queue", "foreign-approval"]);
+  expect(run.status).toBe(1);
+  expect(run.stderr).toContain("exact current approved plan");
+  expect(store.getArtifact(featureId, "plan-v1-approval.json")).toEqual(prior);
+  const next = await planning.generate(planning.openSession(featureId), draft);
+  expect(planning.approve(featureId, next).actor).toBe(userInfo().username);
+  expect(planning.approvedForExecution(featureId, next).approval.actor).toBe(userInfo().username);
 });
 
 it("reuses a valid historical delivery strategy with its original plan hash and approval", () => {

@@ -1,9 +1,10 @@
+import { userInfo } from "node:os";
 import { canonicalizePlan } from "@dh/contracts/canonical";
 import type { Draft, PlanningSession } from "@dh/planning";
 import type { LocalStore } from "@dh/storage";
 
 // Seed the original storage format without running today's planning policy.
-export function publishLegacyPlan(store: LocalStore, session: PlanningSession, draft: Draft, approved: boolean) {
+export function publishLegacyPlan(store: LocalStore, session: PlanningSession, draft: Draft, approved: boolean, actor = userInfo().username) {
   const featureId = session.feature.id;
   const { yaml, hash } = canonicalizePlan({
     ...draft, schemaVersion: 1, featureId, revision: 1, repository: session.repository,
@@ -16,7 +17,7 @@ export function publishLegacyPlan(store: LocalStore, session: PlanningSession, d
   if (approved) {
     store.approvePublishedPlan(featureId, binding, () => {}, () => ({
       schemaVersion: 1, kind: "plan", featureId, planRevision: 1, planHash: hash,
-      actor: "fixture-owner", approvedAt: "2026-12-16T12:00:00Z",
+      actor, approvedAt: "2026-12-16T12:00:00Z",
     }));
   }
   return binding;

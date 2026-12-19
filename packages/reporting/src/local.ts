@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { userInfo } from "node:os";
+import { assertActor } from "@dh/contracts";
 import { artifactSchema, bindingSchema } from "@dh/delivery";
 import type { ArtifactRef, Binding, Delivery } from "@dh/delivery";
 import { LocalStore } from "@dh/storage";
@@ -40,7 +42,7 @@ function scoped(store: LocalStore, binding: Binding, reference: ArtifactRef) {
   return { data, record };
 }
 
-function verify(store: LocalStore, snapshot: Snapshot): Pick<ExecutionReport, "coverage" | "integrationChecks"> {
+function verify(store: LocalStore, snapshot: Snapshot, publishing: boolean): Pick<ExecutionReport, "coverage" | "integrationChecks"> {
   const { binding, planApproval, baseSha, itemId, attempts, acceptance, delivery, deliveryOutcome, proposals } = snapshot;
   const approval = readRef(store, binding.featureId, planApproval);
   const published = store.getPublishedPlan(binding.featureId, binding.revision);
@@ -49,6 +51,11 @@ function verify(store: LocalStore, snapshot: Snapshot): Pick<ExecutionReport, "c
     || published?.planHash !== binding.planHash || published.policyHash !== binding.policyHash
     || planApproval.artifact !== `plan-v${binding.revision}-approval.json`) {
     throw new Error("Execution plan approval evidence is invalid");
+  }
+  if (publishing) {
+    assertActor(approval.actor, userInfo().username);
+    if (snapshot.mergeApproval) assertActor(snapshot.mergeApproval.actor, approval.actor);
+    for (const decision of snapshot.decisions) assertActor(decision.actor, approval.actor);
   }
   const candidate = (ref: ArtifactRef, sha: string) => {
     const { data, record } = scoped(store, binding, ref);
@@ -175,7 +182,7 @@ export function publishReport(
     const checkpoint = store.getArtifact(featureId, `e08-v${revision}-${snapshot.itemId.toLowerCase()}-acceptance.json`);
     if (checkpoint) verified = { ...snapshot, acceptance: { artifact: checkpoint.artifact.name, sha256: checkpoint.artifact.sha256 } };
   }
-  const projection = verify(store, verified);
+  const projection = verify(store, verified, !found);
   const kind = snapshot.phase === "AWAITING_MERGE_APPROVAL" ? "approval"
     : snapshot.phase === "BLOCKED" && snapshot.options?.length ? "decision"
     : snapshot.phase === "COMPLETED" ? "completed" : undefined;

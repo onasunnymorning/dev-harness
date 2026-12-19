@@ -2,24 +2,28 @@ import {
   ActivityCancellationType, ActivityFailure, ApplicationFailure, CancellationScope, condition, defineQuery, defineSignal, defineUpdate,
   isCancellation, patched, proxyActivities, setHandler, workflowInfo,
 } from "@temporalio/workflow";
-import { assertDeliveryApproval, bindingSchema } from "@dh/delivery";
+import { assertDeliveryApproval, bindingSchema, deliveryEvidenceFailure, deliveryRetry, parseDeliveryApproval } from "@dh/delivery";
 import type { ArtifactRef, Binding, Delivery, MergeApproval } from "@dh/delivery";
 import type { Attempt } from "@dh/quality";
 import {
-  decisionUpdate, executionId, executionQuery, legacyPublicText, mergeStage, mergeUpdate, pauseSignal, publicText, resumeSignal, validateDecision,
+  decisionUpdate, executionId, executionQuery, legacyPublicText, mergeStage, mergeUpdate, parseDecision,
+  pauseSignal, publicText, resumeSignal, validateDecision,
 } from "@dh/reporting";
 import type { Choice, Decision, ExecutionStatus, Phase, Proposal, Snapshot } from "@dh/reporting";
 import type { ExecutionActivities } from "./e08-activities.js";
 import { policyFailureReasons } from "./e08-failures.js";
 import type { PolicyFailureType } from "./e08-failures.js";
 
-const activities = proxyActivities<ExecutionActivities>({
+const activityOptions = {
   startToCloseTimeout: "220 seconds",
   scheduleToCloseTimeout: "460 seconds",
   heartbeatTimeout: "3 seconds",
   cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-  retry: { maximumAttempts: 3, maximumInterval: "3 seconds" },
+} as const;
+const activities = proxyActivities<ExecutionActivities>({
+  ...activityOptions, retry: { maximumAttempts: 3, maximumInterval: "3 seconds" },
 });
+const deliverySteps = proxyActivities<Pick<ExecutionActivities, "deliver" | "finish">>({ ...activityOptions, retry: deliveryRetry });
 const statusQuery = defineQuery<ExecutionStatus>(executionQuery);
 const decide = defineUpdate<Decision, [Decision]>(decisionUpdate);
 const approveMerge = defineUpdate<void, [MergeApproval]>(mergeUpdate);
@@ -37,7 +41,7 @@ export async function ReportedFeatureWorkflow(input: Binding): Promise<Execution
   }
   let status: ExecutionStatus = { binding, phase: "EXECUTING" };
   setHandler(statusQuery, () => status);
-  const { run, planApproval, modelLimitCents } = await activities.load(binding);
+  const { run, planApproval, planApprover, modelLimitCents } = await activities.load(binding);
   const attempts: Attempt[] = [];
   const proposals: Proposal[] = [];
   const decisions: Decision[] = [];
@@ -53,21 +57,24 @@ export async function ReportedFeatureWorkflow(input: Binding): Promise<Execution
   let stage = "implementation";
   setHandler(pause, () => { paused = true; });
   setHandler(resume, () => { paused = false; });
+  // Temporal replays accepted Updates without running their validators. Preserve
+  // the original parsing order for recorded payloads and gate new submissions.
   setHandler(decide, (input) => {
-    const validated = validateDecision(status, input);
+    const validated = parseDecision(status, input);
     decision = validated;
     decisions.push(validated);
     return validated;
   }, { validator(input) {
     if (decision) throw new Error("A decision was already recorded for this escalation");
-    validateDecision(status, input);
+    validateDecision(status, input, planApprover);
   } });
   setHandler(approveMerge, (approval) => {
-    mergeApproval = assertDeliveryApproval(binding, delivery!, approval);
+    mergeApproval = parseDeliveryApproval(binding, delivery!, approval);
   }, { validator(approval) {
     if (status.phase !== "AWAITING_MERGE_APPROVAL" || !delivery || mergeApproval) {
       throw new Error("No pending integration approval");
     }
+    if (delivery.planApprover !== planApprover) throw new Error("Delivery does not match the plan approver");
     assertDeliveryApproval(binding, delivery, approval);
   } });
 
@@ -100,6 +107,7 @@ export async function ReportedFeatureWorkflow(input: Binding): Promise<Execution
       if (isCancellation(error) && !CancellationScope.current().consideredCancelled) throw new ActiveTimeExhausted();
       if (isCancellation(error)) throw error;
       const cause = error instanceof ActivityFailure ? error.cause : undefined;
+      if (cause instanceof ApplicationFailure && cause.type === deliveryEvidenceFailure) throw error;
       if (cause instanceof ApplicationFailure && cause.nonRetryable && cause.type && Object.hasOwn(policyFailureReasons, cause.type)) {
         throw new StageFailed(policyFailureReasons[cause.type as PolicyFailureType]);
       }
@@ -169,7 +177,7 @@ export async function ReportedFeatureWorkflow(input: Binding): Promise<Execution
     const stopped = await quality();
     if (stopped) return stopped;
     const request = { ...binding, checkpoints: [{ ...acceptance!, itemId: run.itemId }] };
-    const pushed = await active("DELIVERING", "integration and pull request", () => activities.deliver(request));
+    const pushed = await active("DELIVERING", "integration and pull request", () => deliverySteps.deliver(request));
     if ("phase" in pushed) {
       deliveryOutcome = pushed.report;
       return await stop(pushed.reason);
@@ -178,13 +186,13 @@ export async function ReportedFeatureWorkflow(input: Binding): Promise<Execution
     stage = "integration approval";
     await record("AWAITING_MERGE_APPROVAL");
     await condition(() => mergeApproval !== undefined);
-    let result = await active("MERGING", mergeStage, () => activities.finish(request, pushed, mergeApproval!));
+    let result = await active("MERGING", mergeStage, () => deliverySteps.finish(request, pushed, mergeApproval!));
     deliveryOutcome = result.report;
     if (result.phase === "BLOCKED" && result.retry && patched("e08-confirmed-merge-retry")) {
       const choice = await resolve(result.reason, true);
       if (choice !== "retry") return await endDecision(choice, result.reason);
       const retry = { decisionReport: decision!.evidence, rejection: result.retry };
-      result = await active("MERGING", mergeStage, () => activities.finish(request, pushed, mergeApproval!, retry));
+      result = await active("MERGING", mergeStage, () => deliverySteps.finish(request, pushed, mergeApproval!, retry));
       deliveryOutcome = result.report;
     }
     if (result.phase === "BLOCKED") return await stop(result.reason);

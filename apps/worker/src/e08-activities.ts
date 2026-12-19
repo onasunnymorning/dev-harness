@@ -5,9 +5,9 @@ import type { CodingAgent } from "@dh/agents";
 import { ExecutionApprovalError, Planning } from "@dh/planning";
 import { ModelLedger, RoutedCodingAgent } from "@dh/providers";
 import { qualityPipeline } from "@dh/quality/activities";
-import { artifactSchema, bindingSchema, branchFor } from "@dh/delivery";
+import { artifactSchema, bindingSchema, branchFor, deliveryEvidenceFailure } from "@dh/delivery";
 import type { ArtifactRef, Binding, Delivery, MergeApproval, MergeRetry } from "@dh/delivery";
-import { deliveryActivities } from "@dh/delivery/activities";
+import { deliveryActivities, DeliveryEvidenceFailure, deliveryStore } from "@dh/delivery/activities";
 import type { DisposableGit } from "@dh/delivery/git";
 import type { Attempt, Run } from "@dh/quality";
 import type { Proposal, Snapshot } from "@dh/reporting";
@@ -35,6 +35,7 @@ async function heartbeat<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T>
   try {
     return await fn(context.cancellationSignal);
   } catch (error) {
+    if (error instanceof DeliveryEvidenceFailure) throw ApplicationFailure.nonRetryable(error.message, deliveryEvidenceFailure);
     if (error instanceof ExecutionApprovalError) throw policyFailure(`e08:${error.reason}`);
     if (error instanceof CurrentPlanApprovalError) throw policyFailure("e08:approval-invalid");
     throw error;
@@ -42,7 +43,7 @@ async function heartbeat<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T>
 }
 
 export function executionActivities(home: string, git: DisposableGit, mockApi: string, options: Options) {
-  const deliver = deliveryActivities(home, git, mockApi);
+  const deliver = deliveryActivities(home, git, mockApi, { attempt: () => Context.current().info.attempt, validateMergeRetry });
   const base = git.snapshot(git.baseSha);
   const baseFiles = new Map(base.map(({ path, content }) => [path, content]));
   const selected = () => new OpenPlan(home);
@@ -63,7 +64,7 @@ export function executionActivities(home: string, git: DisposableGit, mockApi: s
       left?.artifact === right.artifact && left.sha256 === right.sha256;
     const decisionReport = artifactSchema.parse(retry.decisionReport);
     const rejection = artifactSchema.parse(retry.rejection);
-    const store = new LocalStore(home);
+    const store = deliveryStore(home);
     try {
       const reports = listReports(store, binding.featureId, binding.revision);
       const blocked = reports.find(({ ref }) => matches(ref, decisionReport))?.report;
@@ -73,6 +74,7 @@ export function executionActivities(home: string, git: DisposableGit, mockApi: s
         || JSON.stringify(blocked.binding) !== JSON.stringify(asBinding(binding))
         || JSON.stringify(blocked.delivery) !== JSON.stringify(delivery) || JSON.stringify(blocked.mergeApproval) !== JSON.stringify(approval)
         || current?.phase !== "MERGING" || current.stage !== mergeStage || decision?.choice !== "retry"
+        || decision.actor !== approval.actor || decision.actor !== delivery.planApprover
         || !matches(decision.evidence, decisionReport) || !blocked.deliveryOutcome || !matches(current.deliveryOutcome, blocked.deliveryOutcome)) {
         throw new Error("Merge retry requires the recorded decision on the current blocked report");
       }
@@ -189,7 +191,7 @@ export function executionActivities(home: string, git: DisposableGit, mockApi: s
       return heartbeat(async () => {
         try {
           const binding = bindingSchema.parse(input);
-          const { plan, policy } = selected().approved(binding);
+          const { plan, policy, approval } = selected().approved(binding);
           const run = await quality.load(binding);
           if (git.branch("main") !== run.baseSha || run.checks.some(({ argv, protectedPaths }) =>
             [argv[1], ...(protectedPaths ?? [])].some((path) => path === featureSource || !baseFiles.has(path)))) {
@@ -204,7 +206,7 @@ export function executionActivities(home: string, git: DisposableGit, mockApi: s
           try {
             const record = store.getArtifact(binding.featureId, `plan-v${binding.revision}-approval.json`);
             if (!record) throw new Error("Plan approval evidence is missing");
-            return { run, modelLimitCents: plan.budget.maxModelSpendUsdCents,
+            return { run, modelLimitCents: plan.budget.maxModelSpendUsdCents, planApprover: approval.actor,
               planApproval: { artifact: record.artifact.name, sha256: record.artifact.sha256 } };
           } finally { store.close(); }
         } catch (error) {
@@ -235,10 +237,7 @@ export function executionActivities(home: string, git: DisposableGit, mockApi: s
       return heartbeat((signal) => deliver.deliver(request, signal));
     },
     finish(request: Parameters<typeof deliver.finish>[0], delivery: Delivery, approval: MergeApproval, retry?: MergeRetry) {
-      return heartbeat((signal) => {
-        if (retry) validateMergeRetry(request, delivery, approval, retry);
-        return deliver.finish(request, delivery, approval, signal, retry);
-      });
+      return heartbeat((signal) => deliver.finish(request, delivery, approval, signal, retry));
     },
     report(generation: number, snapshot: Snapshot) {
       return heartbeat(async (signal) => {

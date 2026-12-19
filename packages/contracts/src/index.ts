@@ -117,6 +117,16 @@ export const planSchema = z.strictObject({
   }
 });
 
+// Keep historical records readable. Apply the local identity policy at authorization time.
+export const actorSchema = z.string().regex(/^[A-Za-z0-9@._-]{1,100}$/);
+
+export function assertActor(actor: unknown, expected: unknown): void {
+  if (!actorSchema.safeParse(expected).success) {
+    throw new Error("Missing or invalid trusted actor. Start a newly approved revision.");
+  }
+  if (actor !== expected) throw new Error("Actor must match the local plan approver");
+}
+
 const approvalFields = {
   schemaVersion: version,
   featureId: featureIdSchema,

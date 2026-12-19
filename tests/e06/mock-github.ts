@@ -12,6 +12,7 @@ type Record = {
 type Fault = "none" | "drop-before" | "hold-after";
 type ReadyFault = Fault | "drop-after" | "forbidden" | "graphql-error" | "false-success";
 type MergeFault = Fault | "reject-conflict" | "reject-forbidden" | "unconfirmed-conflict";
+type ReadFault = number | "reset" | "pass";
 const repository = "fixture/delivery";
 const root = `/repos/${repository}/pulls`;
 const serverRequiredChecks = ["integration"];
@@ -41,6 +42,8 @@ export async function mockGitHub(git: DisposableGit) {
   const checks = new Map<number, { ids: string[]; headSha: string; baseSha: string; state: "passed" | "failed" }>();
   const mergeRequests: { operation: string; attempt: number }[] = [];
   const readyRequests: { number: number; operation: string }[] = [];
+  const reads = { list: 0, pull: 0, receipt: 0, ci: 0 };
+  const faults: { [key in keyof typeof reads]: ReadFault[] } = { list: [], pull: [], receipt: [], ci: [] };
   const behavior = {
     createFault: "none" as Fault, mergeFault: "none" as MergeFault, protected: true,
     readyFault: "none" as ReadyFault,
@@ -72,6 +75,14 @@ export async function mockGitHub(git: DisposableGit) {
   async function handle(request: IncomingMessage, response: ServerResponse) {
     const url = new URL(request.url ?? "", origin);
     const pathname = url.pathname;
+    if (request.method === "GET") {
+      const kind = pathname === root ? "list" : pathname.startsWith(root + "/") ? "pull"
+        : pathname.startsWith("/_fixture/ci/") ? "ci" : "receipt";
+      reads[kind]++;
+      const fault = faults[kind].shift();
+      if (fault === "reset") return response.destroy();
+      if (typeof fault === "number") return send(response, fault, { message: "private diagnostic canary" });
+    }
     if (pathname === root && request.method === "GET") {
       const head = url.searchParams.get("head");
       const base = url.searchParams.get("base");
@@ -182,7 +193,7 @@ export async function mockGitHub(git: DisposableGit) {
   if (!address || typeof address === "string") throw new Error("Expected fixture API TCP address");
   origin = `http://127.0.0.1:${address.port}`;
   return {
-    origin, behavior, records, mergeRequests, readyRequests,
+    origin, behavior, records, mergeRequests, readyRequests, reads, faults,
     setChecks(number: number, ids = ["integration"], state: "passed" | "failed" = "passed") {
       const record = records.find((item) => item.number === number);
       if (!record) throw new Error("Expected a fixture PR");

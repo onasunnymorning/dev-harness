@@ -395,6 +395,47 @@ with the original limits and assertions. Live GitHub remains unverified.
 See [ADR 0027](docs/decisions/0027-pull-request-topology.md).
 This follow-up is ready for review.
 
+#### PR #1 approval and decision actors
+
+- [x] Bind E02 plan approval to the worker's local account and reject reuse of another account's E04 approval without changing the archived record.
+- [x] Require the plan approver for E02, E06 and E08 merge approvals and for retry, replan and cancel decisions. Recheck the stored approval before a new simulated merge submission.
+- [x] Verify that an invalid direct Temporal Update leaves the gate pending. Preserve historical replay and document the single-user trust boundary.
+
+Seven focused cases passed. Three pre-change Temporal histories replayed
+successfully, covering E02 plan and merge approvals, E06 merge approval,
+and an E08 decision. E06 rejected a forged delivery and merge approval that
+agreed with each other but differed from the stored approver. See the
+[local identity guide](README.md#local-approval-identity-and-trust-boundary)
+and [ADR 0028](docs/decisions/0028-local-approval-identity.md).
+
+Across E01–E08, 168 tests passed including live local Ollama and mock
+GitHub delivery. Docker Desktop became unavailable during the initial
+E03, E05 and E07 runs. All three suites passed after restarting it with
+the original assertions and limits. E08 rejected wrong-user retries
+after restart and separately rejected stale plan, head, base and evidence
+hashes. This follow-up is ready for review.
+
+#### PR #1 transient delivery failures and bounded retries
+
+- [x] Let Temporal retry temporary PR, CI and receipt reads and SQLite contention within three total attempts per delivery or merge Activity.
+- [x] Preserve write intents, approvals and checkpoints. Reconcile interrupted writes and keep a second merge submission subject to the recorded human decision.
+- [x] Drain parallel components and prioritize permanent failures. Keep failed checks, changed refs, invalid approvals and unknown failures outside automatic retries.
+- [x] Verify cancellation and active-time expiry during backoff, one decision on exhaustion, and workflow failure when the required evidence cannot be saved.
+
+Seven focused E06 cases and four focused E08 cases passed. The evidence
+failure case initially timed out because Temporal received a generic error.
+The workers now supply an explicit non-retryable type. An unavailable
+evidence store failed the workflow after one lookup. A separate outage
+produced one decision after three failed lookups. The saved E02, E06 and
+E08 histories replayed successfully. See the
+[operator guide](README.md#temporary-delivery-failures) and
+[ADR 0029](docs/decisions/0029-bounded-delivery-retries.md).
+
+All 178 E01–E08 tests passed, including live local Ollama, offline
+OpenCode and simulated GitHub delivery. Separate loopback checks verified
+connection refusal, an interrupted response, read timeout and caller
+cancellation. Typechecking and whitespace checks passed. Ready for review.
+
 #### PR #1 canonical plan YAML and hash stability
 
 - [x] Pin the E01 reference plan's exact YAML bytes and SHA-256 in a synthetic approval test.

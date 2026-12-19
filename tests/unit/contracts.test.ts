@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
   approvalSchema,
+  assertActor,
   assertDeliveryStrategy,
   featureSchema,
   planSchema,
@@ -65,6 +66,15 @@ describe("delivery strategy", () => {
 });
 
 describe("E01 contracts", () => {
+  it("requires an exact valid actor and fails closed without a trusted identity", () => {
+    expect(() => assertActor("local.owner-1", "local.owner-1")).not.toThrow();
+    for (const actor of [undefined, null, 42, "", "  ", "owner ", "a\nb", "a".repeat(101), "local/owner"]) {
+      expect(() => assertActor(actor, "owner")).toThrow();
+      expect(() => assertActor(actor, actor)).toThrow();
+    }
+    expect(() => assertActor("Owner", "owner")).toThrow(/plan approver/);
+  });
+
   it("rejects unsupported feature versions and missing merge evidence", () => {
     const feature = { schemaVersion: 1, id: featureId, repositoryId: digest, title: "Fixture", createdAt: approvedAt };
     expect(featureSchema.parse(feature)).toEqual(feature);

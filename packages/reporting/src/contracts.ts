@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { actorSchema, assertActor } from "@dh/contracts";
 import { redactCredentials } from "@dh/contracts/redaction";
 import { artifactSchema, bindingSchema } from "@dh/delivery";
 import type { ArtifactRef, Binding, Delivery, MergeApproval } from "@dh/delivery";
@@ -20,7 +21,7 @@ const choiceSchema = z.enum(["retry", "replan", "cancel"]);
 export type Choice = z.infer<typeof choiceSchema>;
 export const decisionSchema = z.strictObject({
   binding: bindingSchema, evidence: artifactSchema,
-  choice: choiceSchema, actor: z.string().regex(/^[A-Za-z0-9@._-]{1,100}$/),
+  choice: choiceSchema, actor: actorSchema,
 });
 export type Decision = z.infer<typeof decisionSchema>;
 export type Proposal = {
@@ -88,7 +89,7 @@ export type ExecutionStatus = {
   delivery?: Delivery;
 };
 
-export function validateDecision(status: ExecutionStatus, payload: unknown): Decision {
+export function parseDecision(status: ExecutionStatus, payload: unknown): Decision {
   const value = decisionSchema.parse(payload);
   const { binding, report } = status;
   if (status.phase !== "BLOCKED" || !status.options?.includes(value.choice) || !report
@@ -97,5 +98,11 @@ export function validateDecision(status: ExecutionStatus, payload: unknown): Dec
     || value.evidence.artifact !== report.artifact || value.evidence.sha256 !== report.sha256) {
     throw new Error("Decision does not match the current escalation and evidence");
   }
+  return value;
+}
+
+export function validateDecision(status: ExecutionStatus, payload: unknown, planApprover: string): Decision {
+  const value = parseDecision(status, payload);
+  assertActor(value.actor, planApprover);
   return value;
 }

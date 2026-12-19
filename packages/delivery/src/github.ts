@@ -2,6 +2,7 @@ import { z } from "zod";
 import { branchFor, branchName, digest, oid, remoteRepository } from "./contracts.js";
 import type { Binding, Delivery, MergeRetry, Pull, PullSpec, Receipt } from "./contracts.js";
 import { OperationBlocked, operationKey, reconcileWrite } from "./journal.js";
+import { TransientDeliveryFailure } from "./failures.js";
 
 const endpoint = `/repos/${remoteRepository}/pulls`;
 const repository = z.object({ full_name: z.literal(remoteRepository) });
@@ -42,6 +43,13 @@ export interface PullRequests {
   read(number: number, signal: AbortSignal): Promise<Pull>;
 }
 
+const temporaryStatuses = new Set([408, 429, 500, 502, 503, 504]);
+const temporaryCodes = new Set([
+  "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+]);
+type ReadOperation = "PR lookup" | "PR read" | "merge receipt" | "protected CI";
+
 class LoopbackTransport {
   private readonly origin: string;
   constructor(url: string) {
@@ -53,12 +61,36 @@ class LoopbackTransport {
     this.origin = parsed.origin;
   }
 
-  async request(path: string, signal: AbortSignal, method: "GET" | "POST" = "GET", body?: unknown) {
+  async request(path: string, signal: AbortSignal, method: "GET" | "POST", body?: unknown) {
     return fetch(this.origin + path, {
       method, redirect: "error",
       signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
       ...(body !== undefined && { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
     });
+  }
+
+  async read(path: string, signal: AbortSignal, operation: ReadOperation) {
+    try {
+      const response = await this.request(path, signal, "GET");
+      if (!response.ok) {
+        await response.body?.cancel();
+        if (operation === "merge receipt" && response.status === 404) return undefined;
+        const reason = `Mock GitHub ${operation} failed (HTTP ${response.status})`;
+        if (temporaryStatuses.has(response.status)) throw new TransientDeliveryFailure(reason);
+        throw new OperationBlocked(reason);
+      }
+      return { data: await json(response), headers: response.headers };
+    } catch (error) {
+      signal.throwIfAborted();
+      const cause = error instanceof Error && error.cause instanceof Error ? error.cause : error;
+      if (error instanceof Error && error.name === "TimeoutError") {
+        throw new TransientDeliveryFailure(`Mock GitHub ${operation} timed out`);
+      }
+      if (cause instanceof Error && "code" in cause && typeof cause.code === "string" && temporaryCodes.has(cause.code)) {
+        throw new TransientDeliveryFailure(`Mock GitHub ${operation} connection failed (${cause.code})`);
+      }
+      throw error;
+    }
   }
 }
 
@@ -101,9 +133,8 @@ export class GitHubFixturePullRequests implements PullRequests {
 
   private async readRaw(number: number, signal: AbortSignal) {
     if (!Number.isSafeInteger(number) || number <= 0) throw new Error("Invalid PR number");
-    const response = await this.client.request(`${endpoint}/${number}`, signal);
-    if (!response.ok) throw new Error(`Mock GitHub pull request read failed (${response.status})`);
-    const payload = rawPull.parse(await json(response));
+    const response = await this.client.read(`${endpoint}/${number}`, signal, "PR read");
+    const payload = rawPull.parse(response?.data);
     if (payload.number !== number) throw new OperationBlocked("GitHub returned a different pull request");
     return payload;
   }
@@ -125,10 +156,9 @@ export class GitHubFixturePullRequests implements PullRequests {
         const matches: z.infer<typeof listedPull>[] = [];
         for (let page = 1; page <= 3; page++) {
           const query = new URLSearchParams({ state: "all", head: `fixture:${spec.head}`, per_page: "30", page: String(page) });
-          const response = await this.client.request(`${endpoint}?${query}`, signal);
-          if (!response.ok) throw new Error(`Mock GitHub reconciliation read failed (${response.status})`);
-          matches.push(...z.array(listedPull).parse(await json(response)).filter((pull) => pull.head.ref === spec.head));
-          if (!response.headers.get("link")?.includes('rel="next"')) break;
+          const response = await this.client.read(`${endpoint}?${query}`, signal, "PR lookup");
+          matches.push(...z.array(listedPull).parse(response?.data).filter((pull) => pull.head.ref === spec.head));
+          if (!response?.headers.get("link")?.includes('rel="next"')) break;
           if (page === 3) throw new OperationBlocked("PR lookup exceeded its reconciliation limit");
         }
         if (matches.length > 1) throw new OperationBlocked(`Multiple pull requests use source branch ${spec.head}`);
@@ -225,13 +255,9 @@ export class SimulatedMerge {
     const expected = { headSha: delivery.integrationSha, baseSha: delivery.baseSha, evidenceHash: delivery.evidenceHash };
     return reconcileWrite(this.home, binding.featureId, key, { number, ...expected, requiredChecks }, signal, {
       observe: async () => {
-        const response = await this.client.request(path, signal);
-        if (response.status === 404) {
-          await response.body?.cancel();
-          return undefined;
-        }
-        if (!response.ok) throw new Error("Could not read the simulated merge receipt");
-        const receipt = receiptSchema.parse(await json(response));
+        const response = await this.client.read(path, signal, "merge receipt");
+        if (!response) return undefined;
+        const receipt = receiptSchema.parse(response.data);
         if (receipt.operation !== key || receipt.headSha !== expected.headSha || receipt.baseSha !== expected.baseSha
           || receipt.evidenceHash !== expected.evidenceHash || receipt.mergedSha !== expected.headSha) {
           throw new OperationBlocked("Simulated merge receipt does not match the approved evidence");
@@ -250,9 +276,8 @@ export class SimulatedMerge {
           || pull.headSha !== expected.headSha || pull.baseSha !== expected.baseSha) {
           throw new OperationBlocked("Pull request head or base changed after approval");
         }
-        const response = await this.client.request(`/_fixture/ci/${number}`, signal);
-        if (!response.ok) throw new Error("Could not verify protected branch checks");
-        const state = ciState.parse(await json(response));
+        const response = await this.client.read(`/_fixture/ci/${number}`, signal, "protected CI");
+        const state = ciState.parse(response?.data);
         if (!state.protected || !requiredChecks.every((id) => state.checks.some((check) =>
           check.id === id && check.state === "passed" && check.headSha === expected.headSha && check.baseSha === expected.baseSha
         ))) throw new OperationBlocked("Required CI or branch protection does not match the approved revision");

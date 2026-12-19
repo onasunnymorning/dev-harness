@@ -1,19 +1,23 @@
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { assertActor } from "@dh/contracts";
 import { redactCredentials } from "@dh/contracts/redaction";
 import { Planning, parsePlanningPolicy } from "@dh/planning";
 import type { PlanningPolicy } from "@dh/planning";
 import { prepareGate, runGate, verifyObservation } from "@dh/quality/gate";
 import type { Observation } from "@dh/quality/gate";
-import { LocalStore } from "@dh/storage";
+import type { LocalStore } from "@dh/storage";
 import { z } from "zod";
-import { artifactSchema, assertDeliveryApproval, branchFor, deliveryRequestSchema, oid, orderItems } from "./contracts.js";
+import { artifactSchema, branchFor, deliveryRequestSchema, oid, orderItems, parseDeliveryApproval } from "./contracts.js";
+import { retryOrBlockReason, transientFailure } from "./failures.js";
 import type {
   ArtifactRef, Binding, Component, Delivery, DeliveryRequest, DeliveryStatus, MergeApproval, MergeRetry, Pull,
 } from "./contracts.js";
 import { DisposableGit, IntegrationConflict } from "./git.js";
 import { GitHubFixturePullRequests, SimulatedMerge } from "./github.js";
-import { OperationBlocked, WriteRejected } from "./journal.js";
+import { deliveryStore, OperationBlocked, WriteRejected } from "./journal.js";
+
+export { deliveryStore };
 
 const reviewedCheckpoint = z.strictObject({
   binding: z.strictObject({
@@ -58,12 +62,20 @@ function requiredChecks(policy: PlanningPolicy) {
   });
 }
 
-export function deliveryActivities(home: string, git: DisposableGit, apiUrl: string, holdAfterBranch = false) {
+export class DeliveryEvidenceFailure extends Error {}
+
+type DeliveryOptions = {
+  holdAfterBranch?: boolean;
+  attempt?: () => number;
+  validateMergeRetry?: (request: DeliveryRequest, delivery: Delivery, approval: MergeApproval, retry: MergeRetry) => void;
+};
+
+export function deliveryActivities(home: string, git: DisposableGit, apiUrl: string, options: DeliveryOptions = {}) {
   const prs = new GitHubFixturePullRequests(home, apiUrl);
   const merges = new SimulatedMerge(home, apiUrl);
 
   function withStore<T>(use: (store: LocalStore) => T): T {
-    const store = new LocalStore(home);
+    const store = deliveryStore(home);
     try { return use(store); } finally { store.close(); }
   }
   function save(binding: Binding, name: string, data: unknown): ArtifactRef {
@@ -81,14 +93,10 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
     });
   }
   function approved(binding: Binding) {
-    try {
-      return withStore((store) => {
-        const planning = new Planning(store, home, { async propose() { throw new Error("Delivery cannot generate plans"); } });
-        return planning.approvedForExecution(binding.featureId, binding);
-      });
-    } catch (error) {
-      throw new OperationBlocked(error instanceof Error ? error.message : "Current plan approval is invalid");
-    }
+    return withStore((store) => {
+      const planning = new Planning(store, home, { async propose() { throw new Error("Delivery cannot generate plans"); } });
+      return planning.approvedForExecution(binding.featureId, binding);
+    });
   }
   function validateCheckpoint(
     binding: Binding, reference: DeliveryRequest["checkpoints"][number], criteria: string[],
@@ -122,12 +130,20 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
   }
   async function publish(branch: string, sha: string, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
-    if (git.publish(branch, sha) && holdAfterBranch) {
+    if (git.publish(branch, sha) && options.holdAfterBranch) {
       console.log(`delivery branch published branch=${branch} sha=${sha}`);
       await delay(60_000, undefined, { signal });
     }
   }
   function blocked(binding: Binding, stage: "delivery" | "merge", reason: string, retained: Retained, retry?: ArtifactRef): Stopped {
+    try {
+      return persistBlock(binding, stage, reason, retained, retry);
+    } catch {
+      // A missing report cannot be advertised as a durable decision or trigger another dispatch.
+      throw new DeliveryEvidenceFailure(`Could not persist ${stage} failure evidence`);
+    }
+  }
+  function persistBlock(binding: Binding, stage: "delivery" | "merge", reason: string, retained: Retained, retry?: ArtifactRef): Stopped {
     const name = `blocked-${stage}`;
     const record = redactBlocked({ binding, stage, reason, retained });
     const existing = withStore((store) => store.getArtifact(binding.featureId, `${prefix(binding)}-${name}.json`));
@@ -145,7 +161,7 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
       let integrationSha = git.baseSha;
       const checks: CheckEvidence[] = [];
       try {
-        const { plan, policy } = approved(binding);
+        const { plan, policy, approval } = approved(binding);
         if (plan.repository.id !== git.id || plan.repository.baseBranch !== "main" || plan.repository.baseSha !== git.baseSha
           || git.branch("main") !== git.baseSha) throw new OperationBlocked("Delivery requires the approved disposable fixture and base");
         const definitions = requiredChecks(policy);
@@ -196,8 +212,9 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
           // Drain every independent delivery before returning, including on partial failure.
           const results = await Promise.allSettled(ordered.map(component));
           for (const value of results) if (value.status === "fulfilled") components.push(value.value);
-          const failed = results.find((value) => value.status === "rejected");
-          if (failed?.status === "rejected") throw failed.reason;
+          const failures = results.filter((value) => value.status === "rejected");
+          const failed = failures.find(({ reason }) => !transientFailure(reason)) ?? failures[0];
+          if (failed) throw failed.reason;
         } else if (plan.delivery.strategy === "stacked") {
           for (const item of ordered) components.push(await component(item));
         } else {
@@ -243,7 +260,8 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
           })),
         };
         const report = save(binding, "integration", details);
-        return { integrationSha, baseSha: git.baseSha, evidenceHash: report.sha256, report, pull, components: incorporated };
+        return { integrationSha, baseSha: git.baseSha, evidenceHash: report.sha256, report, pull,
+          components: incorporated, planApprover: approval.actor };
       } catch (error) {
         signal.throwIfAborted();
         if (error instanceof IntegrationConflict) {
@@ -251,7 +269,7 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
             checkpoints: request.checkpoints, components, conflict: { left: error.left, right: error.right, details: error.details },
           });
         }
-        return blocked(binding, "delivery", error instanceof Error ? error.message : "Delivery failed",
+        return blocked(binding, "delivery", retryOrBlockReason(error, "Delivery", options.attempt?.() ?? 1),
           { checkpoints: request.checkpoints, components, integrationSha, checks });
       }
     },
@@ -259,7 +277,8 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
     async finish(request: DeliveryRequest, delivery: Delivery, approval: MergeApproval, signal: AbortSignal, retry?: MergeRetry): Promise<Finished | Stopped> {
       const binding = bindingOf(request);
       try {
-        assertDeliveryApproval(binding, delivery, approval);
+        if (retry) options.validateMergeRetry?.(request, delivery, approval, retry);
+        parseDeliveryApproval(binding, delivery, approval);
         if (delivery.report.sha256 !== delivery.evidenceHash) throw new OperationBlocked("Exact integration approval is required");
         const report = read<Report>(binding, delivery.report);
         if (!same(report.binding, binding) || !same(report.pull, delivery.pull)
@@ -284,7 +303,12 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
             throw new OperationBlocked("Integration checks do not match the approved head and base");
           }
         }
-        const receipt = await merges.apply(binding, delivery, ids, () => { approved(binding); }, signal, retry);
+        const receipt = await merges.apply(binding, delivery, ids, () => {
+          // Reconcile existing receipts first. Never trust the supplied delivery for a new write.
+          const { approval: planApproval } = approved(binding);
+          assertActor(delivery.planApprover, planApproval.actor);
+          assertActor(approval.actor, planApproval.actor);
+        }, signal, retry);
         const current = git.branch("main");
         if (!current || !git.contains(current, receipt.mergedSha)) {
           throw new OperationBlocked("Protected fixture base does not contain the recorded merge");
@@ -298,7 +322,7 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
         return { phase: "COMPLETED", delivery, mergedSha: receipt.mergedSha, report: archived };
       } catch (error) {
         signal.throwIfAborted();
-        return blocked(binding, "merge", error instanceof Error ? error.message : "Simulated merge stopped", {
+        return blocked(binding, "merge", retryOrBlockReason(error, "Merge", options.attempt?.() ?? 1), {
           delivery, approval, ...(retry && { retry }), ...(error instanceof WriteRejected && { rejection: error.evidence }),
         }, !retry && error instanceof WriteRejected && error.attempt === 1 ? error.evidence : undefined);
       }

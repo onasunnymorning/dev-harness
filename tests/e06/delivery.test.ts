@@ -2,8 +2,9 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Client, Connection } from "@temporalio/client";
@@ -26,6 +27,8 @@ import { mockGitHub } from "./mock-github.js";
 const serverScript = fileURLToPath(new URL("../../scripts/temporal-dev.sh", import.meta.url));
 const workerMain = fileURLToPath(new URL("../../apps/worker/dist/e06.js", import.meta.url));
 const signal = new AbortController().signal;
+const actor = userInfo().username;
+const otherActor = actor === "alice" ? "bob" : "alice";
 let sandbox: string;
 let address: string;
 let temporal: ReturnType<typeof launch>;
@@ -192,13 +195,144 @@ function approval(request: DeliveryRequest, delivery: Delivery): MergeApproval {
   return {
     schemaVersion: 1, kind: "merge", featureId: request.featureId, planRevision: request.revision, planHash: request.planHash,
     integrationSha: delivery.integrationSha, baseSha: delivery.baseSha, evidenceHash: delivery.evidenceHash,
-    actor: "fixture-owner", approvedAt: "2026-12-16T12:00:00Z",
+    actor, approvedAt: "2026-12-16T12:00:00Z",
   };
 }
 
 function move(git: DisposableGit, branch: string, sha: string, expected: string) {
   execFileSync("git", ["-C", git.root, "update-ref", `refs/heads/${branch}`, sha, expected], { timeout: 4_000 });
 }
+
+async function startDelivery(name: string, configure: (api: Awaited<ReturnType<typeof mockGitHub>>) => void) {
+  const fixture = await setup(name);
+  const { home, git, api, request } = fixture;
+  configure(api);
+  const taskQueue = `e06-${name}`;
+  const worker = launch(process.execPath, [workerMain, home, git.root, api.origin, taskQueue, address], process.env);
+  try {
+    await until(worker.logs, (logs) => logs.includes("offline E06 worker ready"), worker.logs);
+    const handle = await new Client({ connection }).workflow.start<(input: DeliveryRequest) => Promise<DeliveryStatus>>(
+      "FixtureDeliveryWorkflow", { args: [request], taskQueue, workflowId: taskQueue, workflowExecutionTimeout: "60 seconds" },
+    );
+    return { ...fixture, handle, worker };
+  } catch (error) { await worker.stop(); throw error; }
+}
+
+it("retries transient lookup, CI and receipt reads through Temporal without repeating writes", async () => {
+  const { home, request, api, worker, handle } = await startDelivery("transient-reads", (api) => {
+    api.faults.list.push(503, "pass", "reset");
+    api.faults.ci.push(429);
+    api.behavior.beforeMerge = () => api.faults.receipt.push(502);
+  });
+  try {
+    const pending = await until(() => handle.query<DeliveryStatus>(deliveryStatusQuery),
+      (status) => status.phase !== "DELIVERING", worker.logs);
+    if (pending.phase !== "AWAITING_MERGE_APPROVAL") throw new Error(JSON.stringify(pending));
+    expect(api.reads.list).toBe(4);
+    api.setChecks(pending.delivery.pull.number);
+    await handle.executeUpdate(deliveryApprovalUpdate, { args: [approval(request, pending.delivery)] });
+    expect(await handle.result()).toMatchObject({ phase: "COMPLETED", mergedSha: pending.delivery.integrationSha });
+    expect(api.reads).toMatchObject({ ci: 2, receipt: 4 });
+    expect(api.behavior).toMatchObject({ createCalls: 1, mergeCalls: 1 });
+    expect(api.readyRequests).toHaveLength(1);
+    const store = new LocalStore(home);
+    try { expect(store.listArtifacts(request.featureId, "e06-v1-blocked")).toEqual([]); }
+    finally { store.close(); }
+  } finally { await worker.stop(); }
+}, 50_000);
+
+it("cancels a transient delivery during Temporal backoff", async () => {
+  const { home, request, api, worker, handle } = await startDelivery("cancel-backoff", (api) => api.faults.list.push(503));
+  try {
+    await until(() => handle.describe(), (description) => Boolean(description.raw.pendingActivities?.[0]?.lastFailure), worker.logs);
+    await handle.cancel();
+    await expect(handle.result()).rejects.toMatchObject({ cause: { name: "CancelledFailure" } });
+    expect(api.reads.list).toBe(1);
+    expect(api.behavior.createCalls).toBe(0);
+    const store = new LocalStore(home);
+    try { expect(store.listArtifacts(request.featureId, "e06-v1-blocked")).toEqual([]); }
+    finally { store.close(); }
+  } finally { await worker.stop(); }
+}, 35_000);
+
+it("lets Temporal retry transient metadata contention without missing its heartbeat", async () => {
+  const fixture = await setup("metadata-busy");
+  const { home, request, activities, api } = fixture;
+  const lock = new DatabaseSync(join(home, "data", "metadata.sqlite"));
+  try {
+    lock.exec("BEGIN EXCLUSIVE");
+    const started = performance.now();
+    await expect(activities.deliver(request, signal)).rejects.toMatchObject({ name: "TransientDeliveryFailure", message: /SQLite/ });
+    expect(performance.now() - started).toBeLessThan(3000);
+    expect(api.reads.list).toBe(0);
+  } finally { lock.close(); }
+  expect((await prepare(fixture)).pull.draft).toBe(false);
+  expect(api.behavior.createCalls).toBe(1);
+}, 20_000);
+
+it("recovers from a transient SQLite operation lock and a lost readiness observation", async () => {
+  const fixture = await setup("sqlite-busy");
+  const { home, request, api, activities } = fixture;
+  mkdirSync(join(home, "delivery-locks"), { recursive: true });
+  const lock = new DatabaseSync(join(home, "delivery-locks", operationKey(request, "pull/integration") + ".sqlite"));
+  try {
+    lock.exec("BEGIN EXCLUSIVE");
+    await expect(activities.deliver(request, signal)).rejects.toMatchObject({ name: "TransientDeliveryFailure", message: /SQLite/ });
+    expect(api.reads.list).toBe(0);
+  } finally { lock.close(); }
+  api.behavior.readyFault = "drop-after";
+  api.faults.pull.push("pass", 504);
+  await expect(activities.deliver(request, signal)).rejects.toMatchObject({ name: "TransientDeliveryFailure", message: /504/ });
+  expect((await prepare(fixture)).pull.draft).toBe(false);
+  expect(api.behavior.createCalls).toBe(1);
+  expect(api.readyRequests).toHaveLength(1);
+}, 30_000);
+
+it("prioritizes a permanent parallel failure over transient contention after draining other components", async () => {
+  const fixture = await setup("parallel-faults", { strategy: "parallel", dependencies: [[], [], []] });
+  const { home, request, api, activities } = fixture;
+  mkdirSync(join(home, "delivery-locks"), { recursive: true });
+  const lock = new DatabaseSync(join(home, "delivery-locks", operationKey(request, "pull/WI-01") + ".sqlite"));
+  try {
+    lock.exec("BEGIN EXCLUSIVE");
+    seedPull(fixture, "WI-02", "main").body = "unowned";
+    const result = await activities.deliver(request, signal);
+    expect(result).toMatchObject({ phase: "BLOCKED", reason: /conflicting pull request/ });
+    expect(artifact(home, request.featureId, result.report)).toMatchObject({ retained: { components: [{ itemId: "WI-03" }] } });
+    expect(api.behavior.createCalls).toBe(1);
+  } finally { lock.close(); }
+}, 25_000);
+
+it("bounds transient CI failures and preserves the exact approval without offering a write retry", async () => {
+  const { home, request, api, worker, handle } = await startDelivery("ci-unavailable", (api) => api.faults.ci.push(408, 500, 503));
+  try {
+    const pending = await until(() => handle.query<DeliveryStatus>(deliveryStatusQuery),
+      (status) => status.phase !== "DELIVERING", worker.logs);
+    if (pending.phase !== "AWAITING_MERGE_APPROVAL") throw new Error(JSON.stringify(pending));
+    const exact = approval(request, pending.delivery);
+    await handle.executeUpdate(deliveryApprovalUpdate, { args: [exact] });
+    const result = await handle.result();
+    if (result.phase !== "BLOCKED") throw new Error("Expected exhausted CI reads");
+    expect(result.reason).toMatch(/Merge stopped after 3 attempts.*protected CI.*503/);
+    expect(JSON.stringify(result)).not.toContain("canary");
+    expect(result.retry).toBeUndefined();
+    expect(artifact(home, request.featureId, result.report)).toMatchObject({
+      stage: "merge", reason: result.reason, retained: { approval: exact, delivery: pending.delivery },
+    });
+    expect(api.reads.ci).toBe(3);
+    expect(api.behavior.mergeCalls).toBe(0);
+  } finally { await worker.stop(); }
+}, 40_000);
+
+it("keeps permission failures and unknown errors terminal even if their message resembles a transient fault", async () => {
+  const { activities, request, api, git } = await setup("permission-failure");
+  api.faults.list.push(403);
+  await expect(activities.deliver(request, signal)).resolves.toMatchObject({ phase: "BLOCKED", reason: /HTTP 403/ });
+  git.publish = () => { throw new Error("ECONNRESET SQLITE_BUSY"); };
+  await expect(activities.deliver(request, signal)).resolves.toMatchObject({ phase: "BLOCKED", reason: /ECONNRESET/ });
+  expect(api.reads.list).toBe(1);
+  expect(api.behavior.createCalls).toBe(0);
+}, 20_000);
 
 it("recovers a single delivery across branch publication, ambiguous PR create, and ambiguous simulated merge", async () => {
   const fixture = await setup("recover");
@@ -252,6 +386,11 @@ it("recovers a single delivery across branch publication, ambiguous PR create, a
     expect(api.behavior.mergeCalls).toBe(0);
     expect(git.branch("main")).toBe(git.baseSha);
     const exact = approval(request, pending.delivery);
+    expect(pending.delivery.planApprover).toBe(actor);
+    await expect(handle.executeUpdate(deliveryApprovalUpdate, {
+      args: [{ ...exact, actor: otherActor }],
+    })).rejects.toMatchObject({ cause: { message: expect.stringContaining("plan approver") } });
+    expect(await handle.query(deliveryStatusQuery)).toEqual(pending);
     await expect(handle.executeUpdate(deliveryApprovalUpdate, {
       args: [{ ...exact, evidenceHash: "b".repeat(64) }],
     })).rejects.toMatchObject({ cause: { message: expect.stringContaining("exact pending integration") } });
@@ -689,7 +828,25 @@ it("rechecks protected files on the integrated snapshot before final publication
   expect(api.behavior.createCalls).toBe(0);
 }, 15_000);
 
-it.each(["head", "base", "policy", "evidence", "omitted CI", "stale CI", "protection", "draft"] as const)(
+it("checks the stored plan approver before a merge write even if the delivery and actor agree", async () => {
+  const fixture = await setup("actor-preflight");
+  const { request, activities, api } = fixture;
+  const delivery = await prepare(fixture);
+  const exact = approval(request, delivery);
+  api.setChecks(delivery.pull.number);
+  const forged = { ...delivery, planApprover: otherActor };
+  await expect(activities.finish(request, forged, { ...exact, actor: otherActor }, signal))
+    .resolves.toMatchObject({ phase: "BLOCKED", reason: /plan approver/ });
+  const legacy = JSON.parse(JSON.stringify(delivery));
+  delete legacy.planApprover;
+  await expect(activities.finish(request, legacy, exact, signal))
+    .resolves.toMatchObject({ phase: "BLOCKED", reason: /plan approver/ });
+  expect(api.behavior.mergeCalls).toBe(0);
+  await expect(activities.finish(request, delivery, exact, signal)).resolves.toMatchObject({ phase: "COMPLETED" });
+  expect(api.behavior.mergeCalls).toBe(1);
+}, 20_000);
+
+it.each(["head", "base", "policy", "evidence", "actor", "omitted CI", "stale CI", "protection", "draft"] as const)(
   "rechecks %s after a confirmed merge rejection", async (changed) => {
     const fixture = await setup("retry-preflight");
     const { api, git, request, activities } = fixture;
@@ -721,11 +878,12 @@ it.each(["head", "base", "policy", "evidence", "omitted CI", "stale CI", "protec
 
     const reasons = {
       head: /head or base changed/, base: /head or base changed/, policy: /policy changed/,
-      evidence: /exact pending integration/, "omitted CI": /Required CI/, "stale CI": /Required CI/,
+      actor: /plan approver/, evidence: /exact pending integration/, "omitted CI": /Required CI/, "stale CI": /Required CI/,
       protection: /Required CI/, draft: /still a draft/,
     };
-    const second = await activities.finish(request, delivery, changed === "evidence" ? { ...exact, evidenceHash: "f".repeat(64) } : exact,
-      signal, { decisionReport: first.report, rejection: first.retry });
+    const retryApproval = { ...exact, ...(changed === "evidence" && { evidenceHash: "f".repeat(64) }),
+      ...(changed === "actor" && { actor: otherActor }) };
+    const second = await activities.finish(request, delivery, retryApproval, signal, { decisionReport: first.report, rejection: first.retry });
     expect(second).toMatchObject({ phase: "BLOCKED", reason: expect.stringMatching(reasons[changed]) });
     expect(second.report).not.toEqual(first.report);
     expect(artifact(fixture.home, request.featureId, first.report)).toMatchObject({ retained: { rejection: first.retry } });

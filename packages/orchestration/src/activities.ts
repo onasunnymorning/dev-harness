@@ -1,10 +1,11 @@
 import { fork } from "node:child_process";
+import { userInfo } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { ApplicationFailure } from "@temporalio/common";
 import { Context } from "@temporalio/activity";
-import { planSchema } from "@dh/contracts";
+import { actorSchema, assertActor, planApprovalSchema, planSchema } from "@dh/contracts";
 import type { Plan } from "@dh/contracts";
 import { canonicalizePlan } from "@dh/contracts/canonical";
 import { LocalStore } from "@dh/storage";
@@ -77,8 +78,24 @@ export function makeActivities(fixture: Fixture, homePath: string, controls: Fix
   const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
   const prefix = (attempt: Attempt) => `${attempt.itemId.toLowerCase()}-try-${attempt.attempt}`;
 
+  function checkActor(run: Run, actor: string, initial?: PlanApproval) {
+    // Let transient store and OS errors follow the normal Activity retry policy.
+    const saved = initial ? undefined : withStore((store) => store.getArtifact(run.featureId, name(run, "plan-approval.json")));
+    const expected = userInfo().username;
+    try {
+      const record = planApprovalSchema.parse(initial ?? JSON.parse(saved?.content.toString() ?? "null"));
+      if (record.featureId !== run.featureId || record.planRevision !== run.planRevision || record.planHash !== run.planHash) {
+        throw new Error("Plan approval binding changed");
+      }
+      assertActor(record.actor, expected);
+      assertActor(actor, record.actor);
+    } catch {
+      throw ApplicationFailure.nonRetryable("Cannot verify the local plan approver");
+    }
+  }
+
   return {
-    async preparePlan(input: unknown): Promise<Run> {
+    async preparePlan(input: unknown): Promise<Run & { localActor: string }> {
       const plan = planSchema.parse(input);
       if (plan.repository.id !== fixture.repositoryId || plan.repository.baseBranch !== "main"
         || plan.repository.baseSha !== fixture.baseSha
@@ -90,10 +107,11 @@ export function makeActivities(fixture: Fixture, homePath: string, controls: Fix
         featureId: plan.featureId, planRevision: plan.revision, planHash: hash, baseSha: fixture.baseSha,
       };
       save(run, "plan.yaml", yaml);
-      return run;
+      return { ...run, localActor: actorSchema.parse(userInfo().username) };
     },
 
     async recordPlanApproval(run: Run, approval: PlanApproval): Promise<void> {
+      checkActor(run, approval.actor, approval);
       save(run, "plan-approval.json", json(approval));
     },
 
@@ -156,6 +174,7 @@ export function makeActivities(fixture: Fixture, homePath: string, controls: Fix
         }
         return true;
       }
+      checkActor(run, approval.actor);
       if (readRef(fixture, baseRef) !== approval.baseSha
         || readRef(fixture, integrationRef(run)) !== approval.integrationSha) return false;
       save(run, suffix, content);
@@ -172,6 +191,7 @@ export function makeActivities(fixture: Fixture, homePath: string, controls: Fix
 
     async outcome(run: Run, result: FeatureResult): Promise<void> {
       if (result.decision) {
+        checkActor(run, result.decision.actor);
         const { report } = result.decision;
         const current = withStore((store) => store.getArtifact(run.featureId, name(run, "blocked.json")));
         if (current?.artifact.name !== report.artifact || current.artifact.sha256 !== report.sha256) {

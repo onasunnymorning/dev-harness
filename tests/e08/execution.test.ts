@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "@temporalio/worker";
@@ -17,6 +18,8 @@ import { expect, it } from "vitest";
 import { fixture, temporal, until } from "./fixture.js";
 
 const workflowsPath = fileURLToPath(new URL("../../apps/worker/dist/e08-workflow.js", import.meta.url));
+const actor = userInfo().username;
+const otherActor = actor === "alice" ? "bob" : "alice";
 const zero = {
   requests: 0, modelMillis: 0, estimatedMicros: 0, reservedMicros: 0,
   inputTokens: 0, outputTokens: 0, unknownUsage: 0, unresolved: 0,
@@ -58,8 +61,8 @@ it("masks archived reports in CLI views and reuses their original evidence on pu
     expect(store.getArtifact(binding.featureId, original.name)).toEqual({ artifact: original, content: legacy });
     expect(store.getArtifact(binding.featureId, originalMarkdown.name)).toEqual({ artifact: originalMarkdown, content: markdown });
     expect(validateDecision({ binding, phase: "BLOCKED", options: snapshot.options!, report: ref }, {
-      binding, evidence: ref, choice: "replan", actor: "test",
-    }).evidence).toEqual(ref);
+      binding, evidence: ref, choice: "replan", actor,
+    }, actor).evidence).toEqual(ref);
   } finally { try { await runtime.close(); } finally { await test.close(); } }
 }, 25_000);
 
@@ -97,10 +100,13 @@ it("delivers a real local CLI improvement and recovers checkpoints, PRs and noti
     expect(api.readyRequests).toHaveLength(0);
     await second.stop("SIGKILL");
     api.behavior.createFault = "none";
+    api.faults.list.push(503);
 
     const third = runtime.worker(test, queue, "notification");
     await until(() => third.logs(), (logs) => logs.includes("E08 notification persisted"), third.logs);
     expect(reports().filter(({ report }) => report.notification?.kind === "approval")).toHaveLength(1);
+    expect(api.reads.list).toBe(3);
+    expect(reports().some(({ report }) => report.phase === "BLOCKED")).toBe(false);
     await third.stop("SIGKILL");
     await runtime.restart();
     const recovered = runtime.worker(test, queue);
@@ -118,18 +124,29 @@ it("delivers a real local CLI improvement and recovers checkpoints, PRs and noti
       phase: "AWAITING_MERGE_APPROVAL", inbox: [{ kind: "approval", evidence: pending.report }],
     });
     const digest = pending.delivery!.evidenceHash;
-    const stale: MergeApproval = {
+    const exact: MergeApproval = {
       schemaVersion: 1, kind: "merge", featureId: binding.featureId, planRevision: binding.revision,
-      planHash: binding.planHash, actor: "test", approvedAt: new Date().toISOString(),
-      integrationSha: git.baseSha, baseSha: git.baseSha, evidenceHash: digest,
+      planHash: binding.planHash, actor, approvedAt: new Date().toISOString(),
+      integrationSha: pending.delivery!.integrationSha, baseSha: git.baseSha, evidenceHash: digest,
     };
-    await expect(runtime.handle(binding).executeUpdate(mergeUpdate, { args: [stale] }))
-      .rejects.toMatchObject({ cause: { message: expect.stringContaining("exact pending integration") } });
+    await expect(runtime.handle(binding).executeUpdate(mergeUpdate, { args: [{ ...exact, actor: otherActor }] }))
+      .rejects.toMatchObject({ cause: { message: expect.stringContaining("plan approver") } });
+    for (const stale of [
+      { ...exact, integrationSha: git.baseSha }, { ...exact, baseSha: exact.integrationSha },
+      { ...exact, planHash: "e".repeat(64) }, { ...exact, evidenceHash: "f".repeat(64) },
+    ]) {
+      await expect(runtime.handle(binding).executeUpdate(mergeUpdate, { args: [stale] }))
+        .rejects.toMatchObject({ cause: { message: expect.stringContaining("exact pending integration") } });
+    }
+    expect(await readStatus()).toEqual(pending);
+    expect(api.behavior.mergeCalls).toBe(0);
     api.setChecks(pending.delivery!.pull.number);
+    api.faults.ci.push(503);
     api.behavior.mergeFault = "reject-forbidden";
     await runtime.cli(test, "merge", "approve", binding.featureId, digest);
     const blocked = await until(readStatus, (value) => value.phase === "BLOCKED" && Boolean(value.options?.length), recovered.logs);
     expect(blocked).toMatchObject({ reason: expect.stringContaining("403"), options: ["retry", "replan", "cancel"] });
+    expect(api.reads.ci).toBe(2);
     expect(api.behavior.mergeCalls).toBe(1);
     expect(git.branch("main")).toBe(git.baseSha);
     const rejected = reports().at(-1)!.report.deliveryOutcome!;
@@ -141,13 +158,18 @@ it("delivers a real local CLI improvement and recovers checkpoints, PRs and noti
     expect(await until(readStatus, (value) => value.phase === "BLOCKED", retryWorker.logs)).toEqual(blocked);
     expect(reports().filter(({ report }) => report.notification?.kind === "decision")).toHaveLength(1);
     await expect(runtime.handle(binding).executeUpdate(decisionUpdate, {
-      args: [{ binding, evidence: pending.report!, choice: "retry", actor: "test" }],
+      args: [{ binding, evidence: pending.report!, choice: "retry", actor }],
     })).rejects.toMatchObject({ cause: { message: expect.stringContaining("current escalation") } });
+    await expect(runtime.handle(binding).executeUpdate(decisionUpdate, {
+      args: [{ binding, evidence: blocked.report!, choice: "retry", actor: otherActor }],
+    })).rejects.toMatchObject({ cause: { message: expect.stringContaining("plan approver") } });
+    expect(await readStatus()).toEqual(blocked);
+    expect(reports().at(-1)?.report.decisions).toEqual([]);
     expect(api.behavior.mergeCalls).toBe(1);
     api.behavior.mergeFault = "none";
     await runtime.cli(test, "decision", binding.featureId, "retry", blocked.report!.sha256);
     await expect(runtime.handle(binding).executeUpdate(decisionUpdate, {
-      args: [{ binding, evidence: blocked.report!, choice: "retry", actor: "test" }],
+      args: [{ binding, evidence: blocked.report!, choice: "retry", actor }],
     })).rejects.toThrow();
     await expect(runtime.handle(binding).result()).resolves.toMatchObject({ phase: "COMPLETED" });
     expect(api.readyRequests).toHaveLength(1);
@@ -165,11 +187,18 @@ it("delivers a real local CLI improvement and recovers checkpoints, PRs and noti
     expect(completed.report).toMatchObject({
       phase: "COMPLETED", mergedSha: head, modelLimitCents: 0,
       accounting: { estimatedMicros: 0, reservedMicros: 0, inputTokens: expect.any(Number) },
-      mergeApproval: { evidenceHash: digest }, notification: { kind: "completed" },
-      decisions: [{ choice: "retry", evidence: blocked.report }],
+      mergeApproval: { actor, evidenceHash: digest }, notification: { kind: "completed" },
+      decisions: [{ actor, choice: "retry", evidence: blocked.report }],
       delivery: { components: [{ itemId: "WI-01", sha: head, lineage: "incorporated" }] },
     });
     expect(completed.report.accounting.inputTokens).toBeGreaterThan(0);
+    expect(() => publishReport(store, 988, {
+      ...completed.report, mergeApproval: { ...exact, actor: otherActor },
+    }, () => zero)).toThrow(/plan approver/);
+    expect(() => publishReport(store, 989, {
+      ...completed.report, decisions: [{ ...completed.report.decisions[0]!, actor: otherActor }],
+    }, () => zero)).toThrow(/plan approver/);
+    expect(reports().at(-1)).toEqual(completed);
     expect(completed.report.proposals.some(({ model }) => model?.provider === "ollama")).toBe(true);
     expect(completed.report.coverage.map(({ criterionId, integrationChecks }) => ({
       criterionId, integrationChecks,
@@ -219,7 +248,7 @@ it("stops on a failed required check at the repair limit and accepts only a curr
       (status) => status.phase === "BLOCKED" && Boolean(status.options?.length), worker.logs, 80_000);
     expect(current.reason).toContain("Repair budget exhausted");
     expect(current.options).toEqual(["replan", "cancel"]);
-    const valid: Decision = { binding: test.binding, evidence: current.report!, choice: "replan", actor: "test" };
+    const valid: Decision = { binding: test.binding, evidence: current.report!, choice: "replan", actor };
     for (const invalid of [{ ...valid, choice: "retry" }, { ...valid, evidence: { ...valid.evidence, sha256: "f".repeat(64) } }]) {
       await expect(handle.executeUpdate(decisionUpdate, { args: [invalid] })).rejects
         .toMatchObject({ cause: { message: expect.stringContaining("current escalation") } });
@@ -323,8 +352,8 @@ it("publishes an idempotent local report, masks credential canaries, and keeps h
     expect(renderReport(reports[0]!.report)).toContain("&lt;img");
     expect(renderReport(reports[0]!.report)).not.toContain("<img");
     expect(validateDecision({ binding, phase: "BLOCKED", options: ["replan", "cancel"], report: ref }, {
-      binding, evidence: ref, actor: "test", choice: "replan",
-    }).choice).toBe("replan");
+      binding, evidence: ref, actor, choice: "replan",
+    }, actor).choice).toBe("replan");
 
     const canary = join(test.directory, "host-canary");
     writeFileSync(canary, "E08_CANARY");

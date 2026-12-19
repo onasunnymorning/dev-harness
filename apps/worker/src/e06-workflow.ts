@@ -1,5 +1,5 @@
 import { condition, defineQuery, defineUpdate, proxyActivities, setHandler, workflowInfo } from "@temporalio/workflow";
-import { assertDeliveryApproval, deliveryApprovalUpdate, deliveryStatusQuery } from "@dh/delivery";
+import { assertDeliveryApproval, deliveryApprovalUpdate, deliveryRetry, deliveryStatusQuery } from "@dh/delivery";
 import type { Delivery, DeliveryRequest, DeliveryStatus, MergeApproval } from "@dh/delivery";
 
 type Blocked = Extract<DeliveryStatus, { phase: "BLOCKED" }>;
@@ -12,7 +12,7 @@ const activities = proxyActivities<{
   scheduleToCloseTimeout: "180 seconds",
   heartbeatTimeout: "3 seconds",
   cancellationType: "WAIT_CANCELLATION_COMPLETED",
-  retry: { maximumAttempts: 3, maximumInterval: "3 seconds" },
+  retry: deliveryRetry,
 });
 
 const query = defineQuery<DeliveryStatus>(deliveryStatusQuery);

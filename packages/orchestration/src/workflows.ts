@@ -1,4 +1,4 @@
-import { approvalSchema, planSchema } from "@dh/contracts";
+import { approvalSchema, assertActor, planSchema } from "@dh/contracts";
 import {
   ActivityCancellationType, ApplicationFailure, CancellationScope, ChildWorkflowCancellationType,
   ChildWorkflowFailure, TemporalFailure, allHandlersFinished, condition, getExternalWorkflowHandle, isCancellation, patched, proxyActivities,
@@ -146,6 +146,7 @@ export async function FeatureWorkflow({ plan: input }: FeatureInput): Promise<Fe
   }
   const budget = activeBudget(plan.budget.maxActiveMinutes * 60_000);
   let run: Run | undefined;
+  let localActor: string | undefined;
   let planApproval: PlanApproval | undefined;
   let mergeApproval: MergeApproval | undefined;
   let evidence: Evidence | undefined;
@@ -198,6 +199,7 @@ export async function FeatureWorkflow({ plan: input }: FeatureInput): Promise<Fe
         || planApproval || !run || !matchesApproval(run, approval)) {
         throw new Error("Plan approval does not match the pending feature, revision, and hash");
       }
+      assertActor(approval.actor, localActor);
     },
   });
   setHandler(approveMerge, (approval) => { mergeApproval = approval; }, {
@@ -208,6 +210,8 @@ export async function FeatureWorkflow({ plan: input }: FeatureInput): Promise<Fe
         || approval.baseSha !== evidence.baseSha || approval.evidenceHash !== evidence.evidenceHash) {
         throw new Error("Merge approval does not match the pending plan, integration, base, and evidence");
       }
+      assertActor(planApproval?.actor, localActor);
+      assertActor(approval.actor, planApproval?.actor);
     },
   });
 
@@ -224,7 +228,10 @@ export async function FeatureWorkflow({ plan: input }: FeatureInput): Promise<Fe
   }
   setHandler(resolveFeatureBlock, (input) => {
     decision = { ...validateDecision(input), decidedAt: new Date().toISOString() };
-  }, { validator: validateDecision });
+  }, { validator(input) {
+    validateDecision(input);
+    assertActor(planApproval?.actor, localActor);
+  } });
 
   async function checkpoint(resumePhase: FeatureStatus["phase"]) {
     if (paused) {
@@ -242,7 +249,8 @@ export async function FeatureWorkflow({ plan: input }: FeatureInput): Promise<Fe
   }
 
   async function execute(): Promise<FeatureResult> {
-    const prepared = await activities.preparePlan(plan);
+    const { localActor: actor, ...prepared } = await activities.preparePlan(plan);
+    localActor = actor;
     run = prepared;
     phase = "AWAITING_PLAN_APPROVAL";
     await condition(() => planApproval !== undefined);
