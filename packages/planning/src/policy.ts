@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { assertDeliveryStrategy } from "@dh/contracts";
+import { assertDeliveryStrategy, assertPlanLimits, checkLimits } from "@dh/contracts";
 import type { Plan } from "@dh/contracts";
 import { modelRoutingSchema } from "./models.js";
 
@@ -13,7 +13,7 @@ export const checkExecutionSchema = z.strictObject({
   ]).rest(z.string().max(200).refine((arg) => !arg.includes("\0"))).refine((argv) => argv.length <= 12),
   protectedPaths: z.array(z.string().regex(/^src\/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*$/).max(180)).max(31)
     .refine((paths) => new Set(paths).size === paths.length, "Duplicate protected check paths").optional(),
-  timeoutMs: z.int().min(100).max(30_000),
+  timeoutMs: z.int().min(100).max(checkLimits.timeoutMs),
   criteria: z.array(z.string().regex(/^AC-[0-9]{2,}$/)).min(1).max(30)
     .refine((ids) => new Set(ids).size === ids.length, "Duplicate criterion IDs"),
 });
@@ -32,7 +32,7 @@ const policySchema = z.strictObject({
     id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
     command: z.string().min(1).max(512),
     execution: checkExecutionSchema.optional(),
-  })).max(40).refine((checks) => new Set(checks.map(({ id }) => id)).size === checks.length, "Duplicate check IDs"),
+  })).max(checkLimits.checks).refine((checks) => new Set(checks.map(({ id }) => id)).size === checks.length, "Duplicate check IDs"),
 });
 
 export const parsePlanningPolicy = (value: unknown) => policySchema.parse(value);
@@ -72,6 +72,7 @@ export function assertPolicy(plan: Plan, policy: PlanningPolicy): void {
     throw new Error("Trusted policy requires atomic integration for multiple deliveries");
   }
   assertDeliveryStrategy(plan);
+  assertPlanLimits(plan);
   const ids = new Set(plan.acceptanceCriteria.map(({ id }) => id));
   for (const check of policy.requiredChecks) {
     if (check.execution?.criteria.some((id) => !ids.has(id))) {

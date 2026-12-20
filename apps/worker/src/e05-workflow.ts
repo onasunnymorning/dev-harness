@@ -1,19 +1,25 @@
 import { CancellationScope, isCancellation, proxyActivities } from "@temporalio/workflow";
+import { checkStageTimeouts } from "@dh/delivery";
 import type { ArtifactRef, Attempt, CheckResult, Finding, QualityResult, ReviewResult, Run, RunRequest } from "@dh/quality";
 
+const shared = {
+  heartbeatTimeout: "3 seconds",
+  cancellationType: "WAIT_CANCELLATION_COMPLETED",
+  retry: { maximumAttempts: 3, maximumInterval: "3 seconds" },
+} as const;
+const { checks: runChecks } = proxyActivities<{
+  checks(run: Run, number: number, sha: string): Promise<CheckResult[]>;
+}>({ ...shared, ...checkStageTimeouts });
 const activities = proxyActivities<{
   load(request: RunRequest): Promise<Run>;
   propose(run: Run, number: number, previous: Attempt | null): Promise<string>;
-  checks(run: Run, number: number, sha: string): Promise<CheckResult[]>;
   review(run: Run, number: number, sha: string, checks: CheckResult[], prior: Finding[]): Promise<ReviewResult>;
   accept(run: Run, attempt: Attempt): Promise<ArtifactRef>;
   report(run: Run, attempts: Attempt[], status: QualityResult["status"], reason?: string, acceptance?: ArtifactRef): Promise<ArtifactRef>;
 }>({
   startToCloseTimeout: "90 seconds",
   scheduleToCloseTimeout: "180 seconds",
-  heartbeatTimeout: "3 seconds",
-  cancellationType: "WAIT_CANCELLATION_COMPLETED",
-  retry: { maximumAttempts: 3, maximumInterval: "3 seconds" },
+  ...shared,
 });
 
 type Outcome = { acceptance: ArtifactRef } | { reason: string };
@@ -32,7 +38,7 @@ export async function QualityWorkItemWorkflow(request: RunRequest): Promise<Qual
         const attempt: Attempt = { number, sha, checks: [] };
         attempts.push(attempt);
         stage = "required checks";
-        attempt.checks = await activities.checks(run, number, sha);
+        attempt.checks = await runChecks(run, number, sha);
         if (attempt.checks.some(({ status }) => status === "timeout" || status === "infrastructure")) {
           return { reason: "A required check timed out or could not run" };
         }

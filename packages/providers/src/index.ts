@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { isAbsolute } from "node:path";
 import type { AgentEvent, AgentRequest, AgentResult, Checkpoint, CodingAgent, SourceFile } from "@dh/agents";
@@ -35,6 +35,8 @@ function rejection(id: number) {
 
 class Attempt {
   private started: number | undefined;
+  // Calls and time recorded by an earlier worker that lost this attempt.
+  private earlier = { calls: 0, millis: 0 };
   private seen = 0;
   private sent = 0;
   private reports = 0;
@@ -50,10 +52,12 @@ class Attempt {
 
   async begin(signal: AbortSignal): Promise<void> {
     try {
-      if (this.ledger.begin(this.id, this.input.featureId, this.input.budget.timeoutMs, this.limits) === "fallback") {
+      const begun = this.ledger.begin(this.id, this.input.featureId, this.input.budget.timeoutMs, this.limits);
+      if (begun === "fallback") {
         this.fallback = true;
         throw new ModelBudgetError("Prior attempt reached an approved fallback condition");
       }
+      this.earlier = begun;
       this.started = performance.now();
       if (!this.endpoint) {
         this.fallback = true;
@@ -63,9 +67,10 @@ class Attempt {
       if (this.route.provider === "ollama") {
         try {
           await verifyOllama(this.endpoint, this.route, signal);
-        } catch {
+        } catch (error) {
           this.fallback = !signal.aborted;
-          throw new ModelBudgetError("Ollama availability or pinned model capability check failed");
+          throw error instanceof ModelBudgetError ? error
+            : new ModelBudgetError("Ollama availability or pinned model capability check failed");
         }
       }
     } catch (error) {
@@ -77,6 +82,7 @@ class Attempt {
   async exchange(value: unknown, signal: AbortSignal): Promise<unknown> {
     const ordinal = ++this.seen;
     if (this.problem || signal.aborted) return rejection(ordinal);
+    const recorded = this.earlier.calls + ordinal;
     const ceiling = price(this.route, this.route.inputLimit, this.route.outputLimit);
     let reserved = false;
     try {
@@ -86,13 +92,13 @@ class Attempt {
       if (ordinal > 1 && this.route.provider === "ollama") await verifyOllama(this.endpoint, this.route, signal);
       this.revalidate();
       signal.throwIfAborted();
-      this.ledger.reserve(this.id, ordinal, this.input.featureId, ceiling, this.limits);
+      this.ledger.reserve(this.id, recorded, this.input.featureId, ceiling, this.limits);
       reserved = true;
       this.sent++;
-      const response = await modelResponse(this.endpoint, this.route, path, payload, signal, hash([this.id, ordinal]));
+      const response = await modelResponse(this.endpoint, this.route, path, payload, signal, hash([this.id, recorded]));
       if (response.kind === "rejected") {
         const proof = response.proof;
-        this.ledger.settle(this.id, ordinal, { kind: "rejected", proof });
+        this.ledger.settle(this.id, recorded, { kind: "rejected", proof });
         const rateLimited = proof.kind === "provider-rejection" && proof.status === 429;
         this.fallback = this.sent === 1 && !signal.aborted && (proof.kind === "connection-refused" || rateLimited);
         if (proof.kind === "connection-refused") this.problem = "The approved model endpoint refused the connection before dispatch";
@@ -110,7 +116,7 @@ class Attempt {
       if (tokens && (tokens.input > this.route.inputLimit || tokens.output > this.route.outputLimit)) {
         throw new Error("Provider reported usage beyond the approved bound");
       }
-      this.ledger.settle(this.id, ordinal, tokens
+      this.ledger.settle(this.id, recorded, tokens
         ? { kind: "completed", tokens, micros: price(this.route, tokens.input, tokens.output) }
         : { kind: "completed", micros: ceiling });
       if (tokens) {
@@ -135,8 +141,10 @@ class Attempt {
     };
   }
 
-  finish(): void {
-    if (this.started !== undefined) this.ledger.finish(this.id, Math.ceil(performance.now() - this.started), this.fallback);
+  finish(interrupted: boolean): void {
+    if (this.started === undefined) return;
+    const millis = this.earlier.millis + Math.ceil(performance.now() - this.started);
+    this.ledger.finish(this.id, millis, interrupted ? "interrupted" : this.fallback ? "fallback" : "finished");
   }
 }
 
@@ -223,7 +231,7 @@ export class RoutedCodingAgent implements CodingAgent {
           try {
             result = await new OpenCodeFixtureAgent(this.home, {}, relay).execute(input, emit, signal);
           } finally {
-            attempt.finish();
+            attempt.finish(signal.aborted);
           }
           result = {
             ...result, summary: redactCredentials(attempt.problem ?? result.summary),
@@ -234,8 +242,10 @@ export class RoutedCodingAgent implements CodingAgent {
           if (!role.fallback || !attempt.fallback || result.status !== "failed") break;
         }
         if (!result) throw new Error("No approved route was usable");
-        const completed = { ...result, evidence };
-        store.putArtifact(input.featureId, evidence, Buffer.from(JSON.stringify({
+        // Worker shutdown also cancels. Keep its evidence apart so a retried Activity can run the attempt again.
+        const name = result.status === "cancelled" ? `${prefix}-cancelled-${randomUUID()}.json` : evidence;
+        const completed = { ...result, evidence: name };
+        store.putArtifact(input.featureId, name, Buffer.from(JSON.stringify({
           attempts: attempts.map(({ route, status, summary, requests, usage, evidence }) =>
             ({ route, status, summary, requests, usage, evidence })),
           result: completed,

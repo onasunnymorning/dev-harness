@@ -130,7 +130,7 @@ The interview accepts semicolon-separated lists. Use `--answers <file>` on `plan
 
 Context comes from committed Git objects at the selected local base SHA. The planner includes small existing `README.md`, `AGENTS.md`, and `docs/architecture.md` files and accepts extra paths via `--context <paths...>`. Each text file is capped at 4 KiB with a combined cap of 16 KiB. The architect receives this text as untrusted context with an empty workspace.
 
-`plan approve` displays the preview and asks for the word `approve`. You can explicitly approve a previously reviewed plan with `--revision <n> --hash <sha256>`. The command records the local actor and verifies that the revision, base, and trusted policy are current. Approval records intent for the execution gate. To inspect approval history as JSON Lines, run `pnpm dh plan show FEAT-001 --format approvals`.
+`plan approve` displays the preview and asks for the word `approve`. You can explicitly approve a previously reviewed plan with `--revision <n> --hash <sha256>`. The command records the local actor and verifies that the revision, base, and trusted policy are current. Approval records intent for the execution gate. A plan can have up to 16 work items and 32 acceptance criteria. A criterion's ID and description can have up to 512 characters together. To inspect approval history as JSON Lines, run `pnpm dh plan show FEAT-001 --format approvals`.
 
 The optional trusted policy is `$DH_HOME/config/planning-policy.json` (under `~/.developer-harness` by default). It defines approved budget ceilings, delivery modes, and required checks. The harness snapshots it with the plan revision. Repository content cannot supply or override this file. An example that requires a fixture check:
 
@@ -171,9 +171,9 @@ A check intended for execution must include an explicit definition within its tr
 }
 ```
 
-The E05 fixture runner loads the check entry point from the approved base under `src/`. Add any verifier helpers to `execution.protectedPaths`. The harness checks that every one of these files matches the candidate and supplies only those files to the verifier. The original `command` string stays available for display in E04 plans.
+The E05 fixture runner loads the check entry point from the approved base under `src/`. Add any verifier helpers to `execution.protectedPaths`. The harness checks that every one of these files matches the candidate and supplies only those files to the verifier. The candidate container also receives the unchanged helpers, but not the entry point, so do not put expected answers in a helper. The original `command` string stays available for display in E04 plans.
 
-A verifier exports a default check function that receives `args`, `read`, `run`, `call`, and `log`. `read(path)` returns candidate source as text or `null`. `run(path, stdin)` executes a candidate `.mjs` script in a separate offline container. `call(path, exportName, args)` reads an exported value or invokes an exported function there. Both return the exit code and bounded stdout and stderr. The verifier asserts on those results and throws on failure. See [ADR 0018](docs/decisions/0018-isolated-quality-verifier.md) for the trust boundary and evidence rules.
+A verifier exports a default check function that receives `args`, `read`, `run`, `call`, and `log`. `read(path)` returns candidate source as text or `null`. `run(path, stdin)` executes a candidate `.mjs` script in a separate offline container. `call(path, exportName, args)` reads an exported value or invokes an exported function there. Both return the exit code and bounded stdout and stderr. A nonzero exit code does not fail the check by itself. The verifier asserts on those results and throws on failure. See [ADR 0018](docs/decisions/0018-isolated-quality-verifier.md) and [ADR 0033](docs/decisions/0033-check-execution-limits.md) for the trust boundary, limits and evidence rules.
 
 Previously recorded checks remain available as history. If a pending execution has results from the earlier runner, generate and approve a fresh plan revision to produce new check evidence before approving integration. The suite uses scripted provider responses, a disposable local Git repository, and a separate acceptance ref.
 
@@ -197,7 +197,8 @@ The fixture worker is `pnpm e06:worker <harness-home> <fixture-directory> <mock-
 ### Temporary delivery failures
 
 E06 and E08 automatically retry temporary PR, CI and merge receipt read
-failures and SQLite lock contention. Each delivery or simulated merge
+failures and SQLite lock contention. They also rerun an integration check
+that timed out or could not run. Each delivery or simulated merge
 step gets **three attempts total**, including the first. The wait counts
 toward E08's active-time budget. No decision is needed while a retry is
 pending. A failed check, changed approval or PR target, or permission
@@ -248,7 +249,7 @@ Add `modelRouting` to the trusted planning policy to allow routed execution. Eac
 }
 ```
 
-The approval binds this policy. Routing evidence records the selected model, attempt outcomes, and feature totals. The ledger counts requests, active milliseconds, and cost estimates or reservations. A worker restart preserves pending reservations. An unresolved paid call blocks further paid dispatch pending reconciliation.
+The approval binds this policy. Routing evidence records the selected model, attempt outcomes, and feature totals. The ledger counts requests, active milliseconds, and cost estimates or reservations. A worker restart preserves pending reservations. An interrupted attempt runs again only if none of its calls cost money. An unresolved paid call blocks further paid dispatch pending reconciliation.
 
 ### Live Ollama verification
 
@@ -259,6 +260,8 @@ OLLAMA_HOST=127.0.0.1:11447 OLLAMA_NO_CLOUD=1 OLLAMA_GO_TEMPLATE=1 \
   OLLAMA_CONTEXT_LENGTH=36864 OLLAMA_MODELS="$PWD/.tools/ollama-models" \
   .tools/ollama-0.40.22/ollama serve
 ```
+
+`OLLAMA_CONTEXT_LENGTH` must be at least the route's `inputLimit` plus `outputLimit`. The harness checks the context of the loaded model before each call and refuses the route if it is smaller. See [ADR 0032](docs/decisions/0032-unpaid-attempt-restart.md).
 
 In another shell, download the pinned public model to that instance and run the evaluation.
 
@@ -308,7 +311,8 @@ pnpm dh report FEAT-001 --format json
 ```
 
 `status` includes the local notification inbox. `logs --follow` shows
-transitions and notifications as reports are published. Reports contain exact
+transitions and notifications as reports are published. It exits with an
+error if the workflow failed without a final report. Reports contain exact
 check and review references, criterion coverage, repair history, PR lineage,
 active time, provider usage, and decisions. Supply `--revision <number>` to
 read the evidence for a historical execution.
@@ -318,7 +322,9 @@ the pending integration. For an escalation, use
 `pnpm dh decision FEAT-001 <choice> <decision-report-sha>`. The report lists
 eligible choices and their consequences. Pause and resume take effect at
 execution boundaries. Cancellation stops in-flight work and keeps the evidence
-already recorded.
+already recorded. If a merge had already landed, the execution ends as
+completed. If its outcome is unconfirmed, the reason says so. See
+[ADR 0031](docs/decisions/0031-interrupted-merge-reconciliation.md).
 
 See ADRs [0016](docs/decisions/0016-reported-feature-workflow.md) and
 [0017](docs/decisions/0017-execution-reports-and-inbox.md).

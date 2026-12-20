@@ -327,13 +327,102 @@ it("recovers after a worker dies during a paid call without sending a duplicate"
   }
 }, 90_000);
 
+it.each(["SIGKILL", "SIGTERM"] as const)("restarts an unpaid local attempt after the worker stops with %s", async (kill) => {
+  const test = await scenario({ routes: [ollama] });
+  const api = await mock("ollama", "stall-once");
+  const runtime = await temporalFixture();
+  try {
+    const queue = `local-${kill.toLowerCase()}`;
+    const first = runtime.startWorker(api.env, test.home, queue);
+    const handle = await runtime.start(test, queue);
+    for (let i = 0; i < 150 && api.calls.length === 0; i++) await delay(100);
+    expect(api.calls, first.output()).toHaveLength(1);
+    await first.stop(kill);
+    const second = runtime.startWorker(api.env, test.home, queue);
+    const result = await handle.result();
+    expect(result.status, JSON.stringify(result) + second.output()).toBe("succeeded");
+    expect(await test.agent({}).recover(result.checkpoint!)).toEqual(restored);
+    const ledger = new ModelLedger(test.home);
+    try {
+      // The interrupted request stays counted, with unknown usage.
+      expect(ledger.accounting(test.request.featureId)).toMatchObject({ requests: 3, unknownUsage: 1, unresolved: 0, reservedMicros: 0 });
+    } finally { ledger.close(); }
+  } finally {
+    await runtime.close();
+    await api.close();
+    test.close();
+  }
+}, 90_000);
+
+it("checks the context size that Ollama actually runs, loading the model first if needed", async () => {
+  const test = await scenario({ routes: [ollama] });
+  const api = await mock("ollama");
+  api.server.context = 4_096;
+  api.server.loaded = false;
+  const agent = test.agent({ ollama: { origin: api.endpoint.origin } });
+  try {
+    const small = await agent.execute(test.request, quiet, signal);
+    expect(small).toMatchObject({ status: "failed", requests: 0, summary: expect.stringMatching(/context of 4096 tokens.*needs 34816/) });
+    expect(api.calls).toEqual([]);
+    expect(api.probes).toEqual(["/api/status", "/api/tags", "/api/show", "/api/ps", "/api/generate", "/api/ps"]);
+    api.server.context = ollama.inputLimit + ollama.outputLimit;
+    const result = await agent.execute({ ...test.request, attempt: 1, role: "repair" }, quiet, signal);
+    expect(result.status, result.summary).toBe("succeeded");
+  } finally {
+    await api.close();
+    test.close();
+  }
+}, 40_000);
+
+it("completes a conversation whose requests together exceed the base output cap", async () => {
+  const route = { ...openai, inputLimit: 131_072 };
+  const test = await scenario({ routes: [route], allowed: [route.id] });
+  const api = await mock("openai", "long-conversation");
+  try {
+    const result = await test.agent({ openai: api.endpoint })
+      .execute({ ...test.request, budget: { maxRequests: 8, timeoutMs: 60_000 } }, quiet, signal);
+    expect(result.status, result.summary).toBe("succeeded");
+    expect(await test.agent({}).recover(result.checkpoint!)).toEqual(restored);
+    expect(api.calls).toHaveLength(8);
+    expect(api.calls.reduce((sum, { raw }) => sum + raw.length, 0)).toBeGreaterThan(512 * 1024);
+  } finally {
+    await api.close();
+    test.close();
+  }
+}, 80_000);
+
+it("charges an interrupted unpaid attempt and refuses to restart a paid or finished one", () => {
+  const home = mkdtempSync(join(tmpdir(), "dh-e07-restart-"));
+  const limits = { requests: 3, millis: 100, micros: 30 };
+  try {
+    const ledger = new ModelLedger(home);
+    try {
+      ledger.begin("local", "feature", 40, limits);
+      ledger.reserve("local", 1, "feature", 0, limits);
+      expect(ledger.begin("local", "feature", 40, limits)).toEqual({ calls: 1, millis: 40 });
+      expect(() => ledger.reserve("local", 1, "feature", 0, limits)).toThrow("already reserved");
+      ledger.reserve("local", 2, "feature", 0, limits);
+      ledger.finish("local", 45, "interrupted");
+      expect(ledger.totals("feature")).toMatchObject({ requests: 2, millis: 45 });
+      expect(() => ledger.begin("local", "feature", 56, limits)).toThrow("time budget");
+      expect(ledger.begin("local", "feature", 40, limits)).toEqual({ calls: 2, millis: 45 });
+      ledger.finish("local", 50, "finished");
+      expect(() => ledger.begin("local", "feature", 1, limits)).toThrow("already recorded");
+      ledger.begin("paid", "feature", 10, limits);
+      ledger.reserve("paid", 1, "feature", 5, limits);
+      ledger.finish("paid", 1, "interrupted");
+      expect(() => ledger.begin("paid", "feature", 1, limits)).toThrow("already recorded");
+    } finally { ledger.close(); }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 it("enforces persistent time, spend and request caps across reopened ledgers", () => {
   const home = mkdtempSync(join(tmpdir(), "dh-e07-ledger-"));
   const limits = { requests: 2, millis: 100, micros: 30 };
   try {
     let ledger = new ModelLedger(home);
     try {
-      expect(ledger.begin("a", "feature", 80, limits)).toBe("started");
+      expect(ledger.begin("a", "feature", 80, limits)).toEqual({ calls: 0, millis: 0 });
       ledger.reserve("a", 1, "feature", 30, limits);
       expect(() => ledger.reserve("a", 1, "feature", 0, limits)).toThrow("already reserved");
       ledger.settle("a", 1, { kind: "completed", micros: 15 });
@@ -346,7 +435,7 @@ it("enforces persistent time, spend and request caps across reopened ledgers", (
       expect(() => ledger.reserve("b", 1, "feature", 16, limits)).toThrow("spend budget");
       ledger.reserve("b", 1, "feature", 15, limits);
       expect(() => ledger.reserve("b", 2, "feature", 0, limits)).toThrow("request budget");
-      ledger.finish("b", 7, false);
+      ledger.finish("b", 7, "finished");
       expect(ledger.totals("feature")).toEqual({ requests: 2, millis: 87, micros: 30, unresolved: 1 });
     } finally { ledger.close(); }
   } finally { rmSync(home, { recursive: true, force: true }); }
@@ -362,7 +451,7 @@ it("replays a confirmed rejection without restoring request or time budget", () 
       ledger.begin("a", "feature", 80, limits);
       ledger.reserve("a", 1, "feature", 30, limits);
       ledger.settle("a", 1, resolution);
-      ledger.finish("a", 70, false);
+      ledger.finish("a", 70, "finished");
     } finally { ledger.close(); }
     ledger = new ModelLedger(home);
     try {
@@ -389,7 +478,7 @@ it("opens a legacy ledger without releasing an unresolved reservation", () => {
     try {
       ledger.begin("legacy", "feature", 30, limits);
       ledger.reserve("legacy", 1, "feature", 10, limits);
-      ledger.finish("legacy", 10, false);
+      ledger.finish("legacy", 10, "finished");
     } finally { ledger.close(); }
     const db = new DatabaseSync(join(home, "data", "model-operations.sqlite"));
     try { db.exec("DROP TABLE model_call_rejections"); } finally { db.close(); }

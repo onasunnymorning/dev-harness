@@ -30,6 +30,7 @@ export const answersSchema = draftSchema.partial().extend({
 export type Draft = z.infer<typeof draftSchema>;
 export type Answers = z.infer<typeof answersSchema>;
 export type { PublishedPlan };
+export { planLimits } from "@dh/contracts";
 export { checkExecutionSchema, parsePlanningPolicy } from "./policy.js";
 export type { PlanningPolicy } from "./policy.js";
 export { modelRoles, modelRoutingSchema } from "./models.js";
@@ -56,7 +57,8 @@ function operationId(value?: string): string {
 }
 
 function display(text: string): string {
-  return text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/gu, "")
+  // Bidirectional controls could make an approver read a different order than the stored text.
+  return text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/gu, "")
     .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
     .replace(/([\\*_`[\]])/g, "\\$1").replace(/\r?\n/g, "\n  ");
 }

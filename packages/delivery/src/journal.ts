@@ -35,6 +35,16 @@ export class WriteRejected extends OperationBlocked {
   }
 }
 
+/** Whether a write may have reached the remote: its last recorded intent has no confirmed rejection. */
+export function writeSubmitted(home: string, featureId: string, operation: string): boolean {
+  const store = deliveryStore(home);
+  const recorded = (name: string) => store.getArtifact(featureId, `e06-${operation}-${name}.json`) !== undefined;
+  try {
+    const attempt = recorded("retry-intent") ? 2 : recorded("intent") ? 1 : undefined;
+    return attempt !== undefined && !recorded(`rejection-${attempt}`);
+  } finally { store.close(); }
+}
+
 export async function reconcileWrite<T>(
   home: string, featureId: string, operation: string, intent: unknown, signal: AbortSignal,
   actions: {

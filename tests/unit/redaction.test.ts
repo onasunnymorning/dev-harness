@@ -11,6 +11,13 @@ it.each([
   ["JSON bearer header", '{"Authorization":"Bearer FAKE.VALUE","ok":true}', '{"Authorization":"Bearer [redacted]","ok":true}'],
   ["control sequences", "ACCESS_\x1b[32mTOKEN=FAKE_\x00VALUE\r\nnext\tline", "ACCESS_TOKEN=[redacted]\nnext\tline"],
   ["standalone tokens", `(ghp_${"F".repeat(36)}), sk-test-${"F".repeat(30)}; AKIA${"F".repeat(16)}`, "([redacted]), [redacted]; [redacted]"],
+  ["secret key", "SECRET_KEY=FAKE_VALUE SECRET_KEY_BASE=FAKE_VALUE", "SECRET_KEY=[redacted] SECRET_KEY_BASE=[redacted]"],
+  ["camelCase qualifiers", '{"authToken":"FAKE","dbPassword":"FAKE","ok":1}', '{"authToken":"[redacted]","dbPassword":"[redacted]","ok":1}'],
+  ["short database password", "DB_PASS=FAKE_VALUE pass=3", "DB_PASS=[redacted] pass=3"],
+  ["JSON inside a JSON string", String.raw`{"log":"{\"password\":\"FAKE, VALUE\",\"ok\":true}"}`, String.raw`{"log":"{\"password\":\"[redacted]\",\"ok\":true}"}`],
+  ["doubly nested JSON", String.raw`\\\"apiKey\\\":\\\"FAKE\\\",\\\"ok\\\":1`, String.raw`\\\"apiKey\\\":\\\"[redacted]\\\",\\\"ok\\\":1`],
+  ["assignment inside a JSON string", String.raw`{"log":"token=FAKE_VALUE"}, \"token=FAKE_VALUE\"`, String.raw`{"log":"token=[redacted]"}, \"token=[redacted]\"`],
+  ["unterminated nested value", String.raw`\"password\":\"FAKE VALUE`, String.raw`\"password\":\"[redacted]\"`],
   ["ordinary diagnostics", 'token count: 19, token_type=Bearer, status="ok", brand=sk-example', 'token count: 19, token_type=Bearer, status="ok", brand=sk-example'],
 ] as const)("redacts %s and is idempotent", (_description, input, expected) => {
   const masked = redactCredentials(input);

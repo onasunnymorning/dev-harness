@@ -173,6 +173,27 @@ it("rejects invalid dependencies, incomplete coverage, budget violations and for
   expect(store.getPublishedPlan(featureId)).toBeUndefined();
 });
 
+it("rejects plans that exceed execution limits before publication", async () => {
+  const session = planning.openSession(featureId);
+  const repeated = structuredClone(draft);
+  repeated.workItems[0]!.criteria = ["AC-01", "AC-01"];
+  const wordy = structuredClone(draft);
+  wordy.acceptanceCriteria[0]!.description = "x".repeat(520);
+  const broad = structuredClone(draft);
+  broad.workItems = Array.from({ length: 17 }, (_, i) =>
+    ({ id: `WI-${String(i + 1).padStart(2, "0")}`, title: "Fixture", dependsOn: [], criteria: ["AC-01", "AC-02"] }));
+  for (const [proposal, problem] of [
+    [repeated, /more than once/], [wordy, /description of AC-01/], [broad, /at most 16 work items/],
+  ] as const) await expect(planning.generate(session, proposal)).rejects.toThrow(problem);
+  expect(store.getPublishedPlan(featureId)).toBeUndefined();
+});
+
+it("removes bidirectional controls from the approval preview", async () => {
+  const view = await planning.generate(planning.openSession(featureId), { ...draft, scope: ["Edit \u202esecret\u202c and \u2066docs\u2069"] });
+  expect(view.markdown).toContain("- Edit secret and docs");
+  expect(view.markdown).not.toMatch(/[\u202a-\u202e\u2066-\u2069]/u);
+});
+
 it("rejects unsupported delivery strategies before invoking the architect or publishing a plan", async () => {
   writePolicy("pnpm fixture-check", false);
   let calls = 0;

@@ -455,6 +455,25 @@ interruption. All 15 E05 tests passed in isolation with unchanged limits
 and assertions. The initial cause remains unconfirmed. Typechecking and
 whitespace checks passed. Ready for review.
 
+#### PR #1 code review fixes
+
+- [x] Reconcile an interrupted merge before E08 reports a block or cancellation.
+- [x] Restart unpaid model attempts and retry storage errors while loading a plan, so a short outage does not use up a revision.
+- [x] Reject plans at approval that the agent or delivery limits cannot execute, and derive check timeouts from the policy limits.
+- [x] Give repair attempts bounded feedback first, and rerun integration checks that timed out or could not run.
+- [x] Let verifiers assert on nonzero exits, and let candidates import unchanged verifier helpers.
+- [x] Check the context of the loaded Ollama model, scale the relay output limit, widen redaction, strip bidirectional controls from the plan preview and end `logs --follow` when a workflow fails.
+- [ ] Run the live Ollama and E08 end-to-end suites on these changes, including the larger CI context.
+
+209 tests passed on Node 22.23.5 and Temporal CLI 1.11.0, which differ from
+the pinned 24.24.0 and 1.7.0. The live Ollama suite and five E08 end-to-end
+tests need Ollama and did not run. The new regression tests that were run against
+the original sources failed there as expected, apart from one whose
+assertion was too weak and has been corrected. See ADRs
+[0031](docs/decisions/0031-interrupted-merge-reconciliation.md),
+[0032](docs/decisions/0032-unpaid-attempt-restart.md) and
+[0033](docs/decisions/0033-check-execution-limits.md).
+
 ## 12. Acceptance tests
 | ID | Scenario | Expected result |
 |---|---|---|

@@ -1,9 +1,10 @@
 import { fileURLToPath } from "node:url";
-import { ApplicationFailure, Context } from "@temporalio/activity";
+import { Context } from "@temporalio/activity";
 import { DefaultLogger, NativeConnection, Runtime, Worker } from "@temporalio/worker";
 import { qualityActivities } from "@dh/quality/activities";
 import { openQualityFixture } from "@dh/quality/fixture";
 import type { ArtifactRef, Attempt, CheckResult, Finding, QualityResult, Run, RunRequest } from "@dh/quality";
+import { loadFailure } from "./load-failure.js";
 
 const [home, fixturePath, taskQueue, address = "127.0.0.1:7233"] = process.argv.slice(2);
 if (!home || !fixturePath || !taskQueue || !/^127\.0\.0\.1:[0-9]+$/.test(address)) {
@@ -30,7 +31,7 @@ try {
     activities: {
       async load(request: RunRequest) {
         try { return await heartbeat(() => implementation.load(request)); }
-        catch (error) { throw ApplicationFailure.nonRetryable(error instanceof Error ? error.message : "Invalid quality input"); }
+        catch (error) { throw loadFailure(error, "Invalid quality input"); }
       },
       propose(run: Run, number: number, previous: Attempt | null) {
         return heartbeat((signal) => implementation.propose(run, number, previous ?? undefined, signal));

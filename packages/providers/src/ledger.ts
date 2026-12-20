@@ -68,23 +68,37 @@ export class ModelLedger {
     }
   }
 
-  begin(id: string, feature: string, millis: number, limits: Limits): "started" | "fallback" {
+  /**
+   * An attempt that lost its worker can start again only if none of its calls cost or reserved money.
+   * Its earlier calls and time stay charged. `calls` and `millis` report what was already recorded.
+   */
+  begin(id: string, feature: string, millis: number, limits: Limits): "fallback" | { calls: number; millis: number } {
     return this.atomic(() => {
-      const prior = this.db.prepare("SELECT state FROM model_attempts WHERE id = ?").get(id);
+      const prior = this.db.prepare(`
+        SELECT state, millis, (SELECT COUNT(*) FROM model_calls WHERE attempt = id) AS calls,
+          EXISTS (SELECT 1 FROM model_calls WHERE attempt = id AND micros > 0) AS paid
+        FROM model_attempts WHERE id = ?
+      `).get(id) as { state: string; millis: number; calls: number; paid: number } | undefined;
       if (prior?.state === "fallback") return "fallback";
-      if (prior) throw new ModelBudgetError("Model attempt already recorded. Review its evidence before retrying.");
+      if (prior && (prior.paid || !["reserved", "interrupted"].includes(prior.state))) {
+        throw new ModelBudgetError("Model attempt already recorded. Review its evidence before retrying.");
+      }
       const spent = this.totals(feature).millis;
       if (spent + millis > limits.millis) throw new ModelBudgetError("Feature model time budget exhausted");
+      if (prior) {
+        this.db.prepare("UPDATE model_attempts SET millis = millis + ?, state = 'reserved' WHERE id = ?").run(millis, id);
+        return { calls: prior.calls, millis: prior.millis };
+      }
       this.db.prepare("INSERT INTO model_attempts (id, feature, millis) VALUES (?, ?, ?)").run(id, feature, millis);
-      return "started";
+      return { calls: 0, millis: 0 };
     });
   }
 
-  finish(id: string, millis: number, fallback: boolean): void {
+  finish(id: string, millis: number, outcome: "finished" | "fallback" | "interrupted"): void {
     this.db.prepare(`
       UPDATE model_attempts SET millis = MIN(millis, ?), state = ?
       WHERE id = ? AND state = 'reserved'
-    `).run(millis, fallback ? "fallback" : "finished", id);
+    `).run(millis, outcome, id);
   }
 
   reserve(id: string, ordinal: number, feature: string, micros: number, limits: Limits): void {

@@ -44,11 +44,14 @@ export function prepareGate(definition: CheckDefinition, base: SourceFile[], fil
     candidate.delete(path);
     return { path, content };
   });
+  // The candidate may share unchanged helpers with the verifier. Its container gets them, but never the
+  // check entry point, and the verifier cannot observe or run a protected file as candidate code.
+  const helpers = verifierFiles.filter(({ path }) => path !== execution.argv[1]);
   const verification: Verification = {
     verifierVersion: 1,
     checkFiles: verifierFiles.map(({ path, content }) => ({ path, sha256: createHash("sha256").update(content).digest("hex") })),
   };
-  return { execution, verification, verifierFiles, candidate };
+  return { execution, verification, verifierFiles, candidate, helpers };
 }
 
 export function verifyObservation(input: unknown, expected: Verification): Observation {
@@ -62,7 +65,7 @@ export function verifyObservation(input: unknown, expected: Verification): Obser
 export async function runGate(
   home: string, key: string, gate: ReturnType<typeof prepareGate>, cancellation: AbortSignal,
 ): Promise<Observation> {
-  const { execution, verification, verifierFiles, candidate } = gate;
+  const { execution, verification, verifierFiles, candidate, helpers } = gate;
   const unavailable = (status: "timeout" | "infrastructure"): Observation => ({
     status, exitCode: null, log: "", truncated: false, verification,
   });
@@ -88,7 +91,6 @@ export async function runGate(
       timer = setTimeout(() => timeout.abort(), execution.timeoutMs);
       let verdict: z.infer<typeof verdictSchema> | undefined;
       let observations = 0;
-      let candidateFailed = false;
       const exitCode = await docker.attach(id, { argv: execution.argv, files: verifierFiles }, signal, async (line) => {
         const frame = JSON.parse(line) as { type?: unknown; value?: unknown };
         if (verdict) throw new Error("Verifier output followed its verdict");
@@ -104,16 +106,16 @@ export async function runGate(
         }
         const runner = await docker.create(candidateWorkspace, "candidate");
         try {
-          const files = Array.from(candidate, ([path, content]) => ({ path, content }));
+          const files = [...Array.from(candidate, ([path, content]) => ({ path, content })), ...helpers];
           const result = await docker.capture(runner, { files, request }, signal);
           if (!await docker.exited(runner, result.exitCode)) throw new Error("Candidate container exit could not be verified");
-          candidateFailed ||= result.exitCode !== 0;
+          // A nonzero exit can be the expected behavior. The approved verifier asserts on it.
           return result;
         } finally { await docker.remove(candidateWorkspace, runner); }
       }, true);
       const exited = await docker.exited(id, exitCode);
       signal.throwIfAborted();
-      if (!exited || !verdict || (verdict.passed ? exitCode !== 0 || candidateFailed : exitCode !== 1)) {
+      if (!exited || !verdict || exitCode !== (verdict.passed ? 0 : 1)) {
         return unavailable("infrastructure");
       }
       const completeLog = verdict.truncated ? verdict.log.slice(0, verdict.log.lastIndexOf("\n") + 1) : verdict.log;

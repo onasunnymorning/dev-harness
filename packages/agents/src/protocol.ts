@@ -1,3 +1,4 @@
+import { planLimits } from "@dh/contracts";
 import { z } from "zod";
 import type { AgentEvent, AgentUsage } from "./index.js";
 
@@ -21,7 +22,7 @@ export const requestSchema = z.strictObject({
   role: z.enum(["implementer", "repair"]),
   model: z.strictObject({ provider: z.literal("fixture"), id: z.literal("coder") }),
   context: z.string().min(1).max(4096),
-  criteria: z.array(z.string().min(1).max(512)).min(1).max(32),
+  criteria: z.array(z.string().min(1).max(planLimits.criterionLength)).min(1).max(planLimits.criteria),
   allowedWrites: z.array(sourcePath).min(1).max(32),
   source: z.union([z.strictObject({ files: snapshot }), z.strictObject({ checkpoint: checkpointRef })]),
   budget: z.strictObject({

@@ -1,10 +1,11 @@
 import { once } from "node:events";
 import { createServer } from "node:http";
 import type { IncomingHttpHeaders, ServerResponse } from "node:http";
-import { replacement } from "./fixture.js";
+import { ollama, replacement } from "./fixture.js";
 
 type Mode = "normal" | "rate-limited" | "invalid-request" | "unauthorized" | "forbidden"
-  | "unconfirmed-rejection" | "wrong-rejection-proof" | "disconnect" | "stall" | "unknown-usage" | "redirect";
+  | "unconfirmed-rejection" | "wrong-rejection-proof" | "disconnect" | "stall" | "stall-once" | "unknown-usage" | "redirect"
+  | "long-conversation";
 type Body = {
   model: string;
   messages: { role: string; content: unknown }[];
@@ -15,12 +16,16 @@ export const modelCanary = "MODEL_DIAGNOSTIC_CANARY";
 const completion = `Fixture edit complete. GITHUB_TOKEN=${modelCanary}`;
 
 function chat(response: ServerResponse, body: Body, mode: Mode) {
-  const tool = !body.messages.some(({ role }) => role === "tool");
+  const results = body.messages.filter(({ role }) => role === "tool").length;
+  // Each of six large writes stays in the conversation, so every later request repeats it.
+  const long = mode === "long-conversation";
+  const tool = results < (long ? 7 : 1);
+  const content = long && results < 6 ? `// ${String(results).repeat(18_000)}\n` : replacement;
   const base = { id: "mock", object: "chat.completion.chunk", created: 1, model: body.model };
   const event = (data: unknown) => response.write(`data: ${JSON.stringify(data)}\n\n`);
   event({ ...base, choices: [{ index: 0, delta: { role: "assistant" } }] });
   event({ ...base, choices: [{ index: 0, delta: tool ? { tool_calls: [{
-    index: 0, id: "mock_write", type: "function", function: { name: "write", arguments: JSON.stringify(args) },
+    index: 0, id: "mock_write", type: "function", function: { name: "write", arguments: JSON.stringify({ ...args, content }) },
   }] } : { content: completion } }] });
   event({ ...base, choices: [{ index: 0, delta: {}, finish_reason: tool ? "tool_calls" : "stop" }] });
   if (mode !== "unknown-usage") {
@@ -49,13 +54,28 @@ function messages(response: ServerResponse, body: Body) {
   response.end();
 }
 
-export async function mock(provider: "openai" | "anthropic", mode: Mode = "normal", redirect?: string) {
+export async function mock(provider: "openai" | "anthropic" | "ollama", mode: Mode = "normal", redirect?: string) {
+  const probes: string[] = [];
+  const runtime = { context: 65_536, loaded: true };
   const key = `mock-${provider}-host-only`;
   const calls: { headers: IncomingHttpHeaders; body: Body; raw: string; path: string | undefined }[] = [];
   const server = createServer(async (request, response) => {
     let raw = "";
     try {
       for await (const chunk of request) raw += String(chunk);
+      if (provider === "ollama" && request.url?.startsWith("/api/")) {
+        probes.push(request.url);
+        if (request.url === "/api/generate") runtime.loaded = true;
+        const model = { name: ollama.model, digest: ollama.digest };
+        const replies: Record<string, unknown> = {
+          "/api/status": { cloud: { disabled: true } }, "/api/tags": { models: [model] },
+          "/api/show": { capabilities: ["completion", "tools"], model_info: { "fixture.context_length": 262_144 } },
+          "/api/ps": { models: runtime.loaded ? [{ ...model, context_length: runtime.context }] : [] },
+          "/api/generate": { done: true },
+        };
+        response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(replies[request.url]));
+        return;
+      }
       const body = JSON.parse(raw) as Body;
       calls.push({ headers: request.headers, body, raw, path: request.url });
       if (mode === "rate-limited" || mode === "invalid-request" || mode === "unauthorized"
@@ -80,10 +100,10 @@ export async function mock(provider: "openai" | "anthropic", mode: Mode = "norma
         response.end('data: {"incomplete":true}\n\n');
         return;
       }
-      if (mode === "stall") return;
+      if (mode === "stall" || (mode === "stall-once" && calls.length === 1)) return;
       response.writeHead(200, { "content-type": "text/event-stream" });
-      if (provider === "openai") chat(response, body, mode);
-      else messages(response, body);
+      if (provider === "anthropic") messages(response, body);
+      else chat(response, body, mode);
     } catch {
       response.writeHead(500).end();
     }
@@ -93,8 +113,8 @@ export async function mock(provider: "openai" | "anthropic", mode: Mode = "norma
   if (!address || typeof address === "string") throw new Error("Mock provider requires TCP");
   const origin = `http://127.0.0.1:${address.port}`;
   return {
-    calls, endpoint: { origin, mockKey: key },
-    env: { [`DH_${provider.toUpperCase()}_MOCK_ORIGIN`]: origin, [`DH_${provider.toUpperCase()}_MOCK_KEY`]: key },
+    calls, probes, server: runtime, endpoint: { origin, mockKey: key },
+    env: provider === "ollama" ? { DH_OLLAMA_ORIGIN: origin } : { [`DH_${provider.toUpperCase()}_MOCK_ORIGIN`]: origin, [`DH_${provider.toUpperCase()}_MOCK_KEY`]: key },
     async close() {
       const done = once(server, "close");
       server.closeAllConnections();

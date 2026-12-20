@@ -2,8 +2,8 @@ import {
   ActivityCancellationType, ActivityFailure, ApplicationFailure, CancellationScope, condition, defineQuery, defineSignal, defineUpdate,
   isCancellation, patched, proxyActivities, setHandler, workflowInfo,
 } from "@temporalio/workflow";
-import { assertDeliveryApproval, bindingSchema, deliveryEvidenceFailure, deliveryRetry, parseDeliveryApproval } from "@dh/delivery";
-import type { ArtifactRef, Binding, Delivery, MergeApproval } from "@dh/delivery";
+import { assertDeliveryApproval, bindingSchema, checkStageTimeouts, deliveryEvidenceFailure, deliveryRetry, parseDeliveryApproval } from "@dh/delivery";
+import type { ArtifactRef, Binding, Delivery, DeliveryRequest, MergeApproval } from "@dh/delivery";
 import type { Attempt } from "@dh/quality";
 import {
   decisionUpdate, executionId, executionQuery, legacyPublicText, mergeStage, mergeUpdate, parseDecision,
@@ -20,10 +20,21 @@ const activityOptions = {
   heartbeatTimeout: "3 seconds",
   cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
 } as const;
-const activities = proxyActivities<ExecutionActivities>({
-  ...activityOptions, retry: { maximumAttempts: 3, maximumInterval: "3 seconds" },
+const retry = { maximumAttempts: 3, maximumInterval: "3 seconds" } as const;
+const activities = proxyActivities<Omit<ExecutionActivities, "load" | "checks" | "deliver" | "finish" | "reconcileMerge">>({
+  ...activityOptions, retry,
 });
-const deliverySteps = proxyActivities<Pick<ExecutionActivities, "deliver" | "finish">>({ ...activityOptions, retry: deliveryRetry });
+// A failed load closes the execution, and its ID cannot start again. Outlast a short storage outage.
+const { load } = proxyActivities<Pick<ExecutionActivities, "load">>({
+  ...activityOptions, retry: { maximumAttempts: 10, maximumInterval: "10 seconds" },
+});
+const { checks: runChecks } = proxyActivities<Pick<ExecutionActivities, "checks">>({ ...activityOptions, ...checkStageTimeouts, retry });
+const { deliver } = proxyActivities<Pick<ExecutionActivities, "deliver">>({
+  ...activityOptions, ...checkStageTimeouts, retry: deliveryRetry,
+});
+const { finish, reconcileMerge } = proxyActivities<Pick<ExecutionActivities, "finish" | "reconcileMerge">>({
+  ...activityOptions, retry: deliveryRetry,
+});
 const statusQuery = defineQuery<ExecutionStatus>(executionQuery);
 const decide = defineUpdate<Decision, [Decision]>(decisionUpdate);
 const approveMerge = defineUpdate<void, [MergeApproval]>(mergeUpdate);
@@ -41,7 +52,7 @@ export async function ReportedFeatureWorkflow(input: Binding): Promise<Execution
   }
   let status: ExecutionStatus = { binding, phase: "EXECUTING" };
   setHandler(statusQuery, () => status);
-  const { run, planApproval, planApprover, modelLimitCents } = await activities.load(binding);
+  const { run, planApproval, planApprover, modelLimitCents } = await load(binding);
   const attempts: Attempt[] = [];
   const proposals: Proposal[] = [];
   const decisions: Decision[] = [];
@@ -54,6 +65,8 @@ export async function ReportedFeatureWorkflow(input: Binding): Promise<Execution
   let delivery: Delivery | undefined;
   let deliveryOutcome: ArtifactRef | undefined;
   let mergedSha: string | undefined;
+  let request: DeliveryRequest | undefined;
+  let mergeStarted = false;
   let stage = "implementation";
   setHandler(pause, () => { paused = true; });
   setHandler(resume, () => { paused = false; });
@@ -156,7 +169,7 @@ export async function ReportedFeatureWorkflow(input: Binding): Promise<Execution
       }
       const attempt: Attempt = { number, sha: proposal.sha, checks: [] };
       attempts.push(attempt);
-      attempt.checks = await active("VALIDATING", "required checks", () => activities.checks(run, number, attempt.sha));
+      attempt.checks = await active("VALIDATING", "required checks", () => runChecks(run, number, attempt.sha));
       if (attempt.checks.some(({ status }) => status === "timeout" || status === "infrastructure")) {
         const reason = "A required check timed out or could not run";
         const choice = await resolve(reason, number < run.maxRepairCycles);
@@ -173,11 +186,30 @@ export async function ReportedFeatureWorkflow(input: Binding): Promise<Execution
     return stop("Repair budget exhausted with failing checks or open findings");
   }
 
+  /** An interrupted merge may have landed. Returns undefined when it did, or a note for the stop reason. */
+  async function interruptedMerge(): Promise<string | undefined> {
+    if (!mergeStarted || !patched("e08-interrupted-merge")) return "";
+    try {
+      const outcome = await reconcileMerge(request!, delivery!, mergeApproval!);
+      if (outcome.phase === "NOT_MERGED") return "";
+      if (outcome.phase === "COMPLETED") {
+        mergedSha = outcome.mergedSha;
+        deliveryOutcome = outcome.report;
+        stage = "archived delivery";
+        return undefined;
+      }
+    } catch (error) {
+      if (isCancellation(error)) throw error;
+    }
+    return " A merge was submitted and its outcome is unconfirmed. Check the base branch before continuing.";
+  }
+
   try {
     const stopped = await quality();
     if (stopped) return stopped;
-    const request = { ...binding, checkpoints: [{ ...acceptance!, itemId: run.itemId }] };
-    const pushed = await active("DELIVERING", "integration and pull request", () => deliverySteps.deliver(request));
+    const pending = { ...binding, checkpoints: [{ ...acceptance!, itemId: run.itemId }] };
+    request = pending;
+    const pushed = await active("DELIVERING", "integration and pull request", () => deliver(pending));
     if ("phase" in pushed) {
       deliveryOutcome = pushed.report;
       return await stop(pushed.reason);
@@ -186,13 +218,16 @@ export async function ReportedFeatureWorkflow(input: Binding): Promise<Execution
     stage = "integration approval";
     await record("AWAITING_MERGE_APPROVAL");
     await condition(() => mergeApproval !== undefined);
-    let result = await active("MERGING", mergeStage, () => deliverySteps.finish(request, pushed, mergeApproval!));
+    let result = await active("MERGING", mergeStage, () => {
+      mergeStarted = true;
+      return finish(pending, pushed, mergeApproval!);
+    });
     deliveryOutcome = result.report;
     if (result.phase === "BLOCKED" && result.retry && patched("e08-confirmed-merge-retry")) {
       const choice = await resolve(result.reason, true);
       if (choice !== "retry") return await endDecision(choice, result.reason);
       const retry = { decisionReport: decision!.evidence, rejection: result.retry };
-      result = await active("MERGING", mergeStage, () => deliverySteps.finish(request, pushed, mergeApproval!, retry));
+      result = await active("MERGING", mergeStage, () => finish(pending, pushed, mergeApproval!, retry));
       deliveryOutcome = result.report;
     }
     if (result.phase === "BLOCKED") return await stop(result.reason);
@@ -201,15 +236,21 @@ export async function ReportedFeatureWorkflow(input: Binding): Promise<Execution
     return await end("COMPLETED");
   } catch (error) {
     if (isCancellation(error) && CancellationScope.current().consideredCancelled) {
-      return CancellationScope.nonCancellable(() => end("CANCELLED", "Execution cancelled. Prior evidence is retained."));
+      return CancellationScope.nonCancellable(async () => {
+        const note = await interruptedMerge();
+        return note === undefined ? end("COMPLETED") : end("CANCELLED", "Execution cancelled. Prior evidence is retained." + note);
+      });
     }
     // Report publication failures must surface as failures. Generating another report would hide the missing evidence.
     if (!(error instanceof ActiveTimeExhausted) && !(error instanceof StageFailed)) throw error;
+    const reason = error instanceof ActiveTimeExhausted ? "Active time budget exhausted" : error.message;
+    const note = await CancellationScope.nonCancellable(interruptedMerge);
     try {
-      return await stop(error instanceof ActiveTimeExhausted ? "Active time budget exhausted" : error.message);
+      if (note === undefined) return await CancellationScope.nonCancellable(() => end("COMPLETED"));
+      return await stop(note ? `${reason.replace(/\.?$/, ".")}${note}` : reason);
     } catch (decisionError) {
       if (isCancellation(decisionError) && CancellationScope.current().consideredCancelled) {
-        return CancellationScope.nonCancellable(() => end("CANCELLED", "Execution cancelled after the active time limit."));
+        return CancellationScope.nonCancellable(() => end("CANCELLED", "Execution cancelled after the active time limit." + (note ?? "")));
       }
       throw decisionError;
     }

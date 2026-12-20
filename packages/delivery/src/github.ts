@@ -1,7 +1,8 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { branchFor, branchName, digest, oid, remoteRepository } from "./contracts.js";
 import type { Binding, Delivery, MergeRetry, Pull, PullSpec, Receipt } from "./contracts.js";
-import { OperationBlocked, operationKey, reconcileWrite } from "./journal.js";
+import { OperationBlocked, operationKey, reconcileWrite, writeSubmitted } from "./journal.js";
 import { TransientDeliveryFailure } from "./failures.js";
 
 const endpoint = `/repos/${remoteRepository}/pulls`;
@@ -244,6 +245,38 @@ export class SimulatedMerge {
     this.pulls = new GitHubFixturePullRequests(home, url);
   }
 
+  /** Whether a merge request for this revision may have reached the server. */
+  submitted(binding: Binding): boolean {
+    return writeSubmitted(this.home, binding.featureId, operationKey(binding, "merge"));
+  }
+
+  /** Look for the receipt of a submitted merge. The server can still be applying a request whose client was cancelled. */
+  async receipt(binding: Binding, delivery: Delivery, signal: AbortSignal): Promise<Receipt | undefined> {
+    for (let read = 0; read < 6; read++) {
+      if (read) await delay(500, undefined, { signal });
+      const found = await this.observe(binding, delivery, signal);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  private async observe(binding: Binding, delivery: Delivery, signal: AbortSignal): Promise<Receipt | undefined> {
+    const { number } = delivery.pull;
+    const response = await this.client.read(`/_fixture/merge/${number}`, signal, "merge receipt");
+    if (!response) return undefined;
+    const receipt = receiptSchema.parse(response.data);
+    if (receipt.operation !== operationKey(binding, "merge") || receipt.headSha !== delivery.integrationSha
+      || receipt.baseSha !== delivery.baseSha || receipt.evidenceHash !== delivery.evidenceHash
+      || receipt.mergedSha !== delivery.integrationSha) {
+      throw new OperationBlocked("Simulated merge receipt does not match the approved evidence");
+    }
+    const pull = await this.pulls.read(number, signal);
+    if (!pull.merged || pull.headSha !== delivery.integrationSha || pull.head !== delivery.pull.head || pull.base !== delivery.pull.base) {
+      throw new OperationBlocked("Pull request state does not confirm the simulated merge");
+    }
+    return receipt;
+  }
+
   async apply(
     binding: Binding, delivery: Delivery, requiredChecks: string[], revalidate: () => void, signal: AbortSignal,
     retry?: MergeRetry,
@@ -254,20 +287,7 @@ export class SimulatedMerge {
     const path = `/_fixture/merge/${number}`;
     const expected = { headSha: delivery.integrationSha, baseSha: delivery.baseSha, evidenceHash: delivery.evidenceHash };
     return reconcileWrite(this.home, binding.featureId, key, { number, ...expected, requiredChecks }, signal, {
-      observe: async () => {
-        const response = await this.client.read(path, signal, "merge receipt");
-        if (!response) return undefined;
-        const receipt = receiptSchema.parse(response.data);
-        if (receipt.operation !== key || receipt.headSha !== expected.headSha || receipt.baseSha !== expected.baseSha
-          || receipt.evidenceHash !== expected.evidenceHash || receipt.mergedSha !== expected.headSha) {
-          throw new OperationBlocked("Simulated merge receipt does not match the approved evidence");
-        }
-        const pull = await this.pulls.read(number, signal);
-        if (!pull.merged || pull.headSha !== expected.headSha || pull.head !== delivery.pull.head || pull.base !== delivery.pull.base) {
-          throw new OperationBlocked("Pull request state does not confirm the simulated merge");
-        }
-        return receipt;
-      },
+      observe: () => this.observe(binding, delivery, signal),
       beforeWrite: async () => {
         if (delivery.pull.draft !== false) throw new OperationBlocked("Approval requires fresh ready-for-review evidence");
         const pull = await this.pulls.read(number, signal);

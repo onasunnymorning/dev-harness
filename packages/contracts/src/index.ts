@@ -156,6 +156,34 @@ export type Feature = z.infer<typeof featureSchema>;
 export type Plan = z.infer<typeof planSchema>;
 export type Approval = z.infer<typeof approvalSchema>;
 
+// The agent protocol, the delivery adapter and the planner enforce the same limits,
+// so a plan that can be approved can also be executed.
+export const planLimits = { workItems: 16, criteria: 32, criterionLength: 512 } as const;
+
+// The check stage runs every required check in one Activity. Its timeout derives from these bounds.
+export const checkLimits = { checks: 40, timeoutMs: 30_000 } as const;
+
+// Like the delivery strategy below, these limits stay outside the schema so archived revisions remain readable.
+export function assertPlanLimits(plan: Plan): void {
+  const { workItems, acceptanceCriteria } = plan;
+  if (workItems.length > planLimits.workItems) {
+    throw new Error(`A plan supports at most ${planLimits.workItems} work items, found ${workItems.length}`);
+  }
+  if (acceptanceCriteria.length > planLimits.criteria) {
+    throw new Error(`A plan supports at most ${planLimits.criteria} acceptance criteria, found ${acceptanceCriteria.length}`);
+  }
+  for (const { id, description } of acceptanceCriteria) {
+    // Agents receive each criterion as "ID: description".
+    const longest = planLimits.criterionLength - id.length - 2;
+    if (description.length > longest) {
+      throw new Error(`The description of ${id} has ${description.length} characters. Use at most ${longest}`);
+    }
+  }
+  for (const { id, criteria } of workItems) {
+    if (new Set(criteria).size !== criteria.length) throw new Error(`Work item ${id} lists a criterion more than once`);
+  }
+}
+
 // Keep delivery capabilities separate from the schema used to read archived revisions.
 export function assertDeliveryStrategy(plan: Plan): void {
   const { strategy, integrationMode } = plan.delivery;
