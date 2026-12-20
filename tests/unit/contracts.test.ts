@@ -4,11 +4,15 @@ import {
   approvalSchema,
   assertActor,
   assertDeliveryStrategy,
+  assertPlanLimits,
+  checkLimits,
   featureSchema,
+  planLimits,
   planSchema,
 } from "@dh/contracts";
 import type { Plan } from "@dh/contracts";
 import { assertPlanApproval, canonicalizePlan } from "@dh/contracts/canonical";
+import { checkStageTimeouts } from "@dh/delivery";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 
@@ -62,6 +66,39 @@ describe("delivery strategy", () => {
     direct.delivery = { strategy, integrationMode: "direct" };
     if (strategy === "parallel") direct.workItems[1]!.dependsOn = [];
     expect(() => assertDeliveryStrategy(direct)).toThrow(/require atomic integration/);
+  });
+});
+
+describe("plan limits", () => {
+  it("rejects plans that could be approved but never executed, and keeps them readable", () => {
+    expect(() => assertPlanLimits(plan)).not.toThrow();
+    const repeated = structuredClone(plan);
+    repeated.workItems[0]!.criteria = ["AC-01", "AC-01"];
+    expect(() => assertPlanLimits(repeated)).toThrow(/WI-01 lists a criterion more than once/);
+
+    const wordy = structuredClone(plan);
+    const longest = planLimits.criterionLength - "AC-01: ".length;
+    wordy.acceptanceCriteria[0]!.description = "x".repeat(longest);
+    expect(() => assertPlanLimits(wordy)).not.toThrow();
+    wordy.acceptanceCriteria[0]!.description += "x";
+    expect(() => assertPlanLimits(wordy)).toThrow(/description of AC-01 has 506 characters. Use at most 505/);
+
+    const crowded = structuredClone(plan);
+    crowded.acceptanceCriteria = Array.from({ length: planLimits.criteria + 1 }, (_, i) =>
+      ({ id: `AC-${String(i + 1).padStart(2, "0")}`, description: "Fixture" }));
+    crowded.workItems[0]!.criteria = crowded.acceptanceCriteria.map(({ id }) => id);
+    expect(() => assertPlanLimits(crowded)).toThrow(/at most 32 acceptance criteria/);
+
+    const broad = structuredClone(plan);
+    broad.workItems = Array.from({ length: planLimits.workItems + 1 }, (_, i) =>
+      ({ id: `WI-${String(i + 1).padStart(2, "0")}`, title: "Fixture", dependsOn: [], criteria: ["AC-01", "AC-02"] }));
+    expect(() => assertPlanLimits(broad)).toThrow(/at most 16 work items, found 17/);
+    for (const archived of [repeated, wordy, crowded, broad]) expect(planSchema.safeParse(archived).success).toBe(true);
+  });
+
+  it("gives the check stage enough time for every check the policy allows", () => {
+    expect(checkStageTimeouts.startToCloseTimeout).toBeGreaterThan(checkLimits.checks * checkLimits.timeoutMs);
+    expect(checkStageTimeouts.scheduleToCloseTimeout).toBeGreaterThanOrEqual(checkStageTimeouts.startToCloseTimeout * 3);
   });
 });
 

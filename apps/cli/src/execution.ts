@@ -1,6 +1,6 @@
 import { userInfo } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
-import { Client, Connection } from "@temporalio/client";
+import { Client, Connection, WorkflowNotFoundError } from "@temporalio/client";
 import type { Command } from "commander";
 import { bindingSchema, digest } from "@dh/delivery";
 import type { Binding, MergeApproval } from "@dh/delivery";
@@ -32,10 +32,14 @@ export function registerExecution(program: Command): void {
 
   const select = (id: string, options: { revision?: string }) => withStore((store) => binding(store, id, options.revision));
 
-  async function connect<T>(use: (client: Client) => Promise<T>) {
+  function openConnection(): Promise<Connection> {
     const address = process.env.DH_TEMPORAL_ADDRESS ?? "127.0.0.1:7233";
     if (!/^127\.0\.0\.1:[0-9]+$/.test(address)) throw new Error("Expected a loopback Temporal address");
-    const connection = await Connection.connect({ address, connectTimeout: "3 seconds" });
+    return Connection.connect({ address, connectTimeout: "3 seconds" });
+  }
+
+  async function connect<T>(use: (client: Client) => Promise<T>) {
+    const connection = await openConnection();
     try { return await use(new Client({ connection })); } finally { await connection.close(); }
   }
 
@@ -90,8 +94,20 @@ export function registerExecution(program: Command): void {
     .action(async (id: string, options: { revision?: string; follow?: boolean }) => {
       const request = select(id, options);
       let generation = 0;
-      while (true) {
-        const events = withStore((store) => listReports(store, id, request.revision));
+      let connection: Connection | undefined;
+      // A failed workflow publishes no final report, so its Temporal state decides when to stop waiting.
+      async function closedAs(): Promise<string | undefined> {
+        connection ??= await openConnection();
+        try {
+          const info = await workflow(new Client({ connection }), request).describe();
+          return info.closeTime && info.status.name;
+        } catch (error) {
+          // The execution may not have started yet.
+          if (error instanceof WorkflowNotFoundError) return undefined;
+          throw error;
+        }
+      }
+      const print = (events: ReturnType<typeof listReports>) => {
         for (const event of events) {
           if (event.report.generation <= generation) continue;
           console.log(JSON.stringify({
@@ -101,10 +117,21 @@ export function registerExecution(program: Command): void {
           generation = event.report.generation;
         }
         const latest = events.at(-1)?.report;
-        if (!options.follow || latest?.phase === "COMPLETED" || latest?.phase === "CANCELLED"
-          || (latest?.phase === "BLOCKED" && !latest.options?.length)) return;
-        await delay(300);
-      }
+        return latest?.phase === "COMPLETED" || latest?.phase === "CANCELLED"
+          || (latest?.phase === "BLOCKED" && !latest.options?.length);
+      };
+      const read = () => withStore((store) => listReports(store, id, request.revision));
+      try {
+        while (!print(read()) && options.follow) {
+          const state = await closedAs();
+          // Reports published before the workflow closed may have arrived since the last read.
+          if (state) {
+            if (print(read())) return;
+            throw new Error(`The execution ended as ${state} without a final report. Run dh status ${id} for its last known state`);
+          }
+          await delay(300);
+        }
+      } finally { await connection?.close(); }
     });
 
   command("decision", "Resolve an escalation by its report hash")

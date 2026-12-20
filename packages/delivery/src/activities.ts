@@ -9,9 +9,9 @@ import type { Observation } from "@dh/quality/gate";
 import type { LocalStore } from "@dh/storage";
 import { z } from "zod";
 import { artifactSchema, branchFor, deliveryRequestSchema, oid, orderItems, parseDeliveryApproval } from "./contracts.js";
-import { retryOrBlockReason, transientFailure } from "./failures.js";
+import { retryOrBlockReason, transientFailure, TransientDeliveryFailure } from "./failures.js";
 import type {
-  ArtifactRef, Binding, Component, Delivery, DeliveryRequest, DeliveryStatus, MergeApproval, MergeRetry, Pull,
+  ArtifactRef, Binding, Component, Delivery, DeliveryRequest, DeliveryStatus, MergeApproval, MergeRetry, Pull, Receipt,
 } from "./contracts.js";
 import { DisposableGit, IntegrationConflict } from "./git.js";
 import { GitHubFixturePullRequests, SimulatedMerge } from "./github.js";
@@ -38,6 +38,7 @@ type Report = {
 };
 type Stopped = Extract<DeliveryStatus, { phase: "BLOCKED" }>;
 type Finished = Extract<DeliveryStatus, { phase: "COMPLETED" }>;
+export type MergeOutcome = Finished | { phase: "NOT_MERGED" } | { phase: "UNCONFIRMED" };
 type Retained = Record<string, unknown> & { conflict?: { left: string; right: string; details: string } };
 
 function redactBlocked<T extends { reason: string; retained: Retained }>(record: T): T {
@@ -239,6 +240,10 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
             checks.push({ artifact: stored.artifact.name, sha256: stored.artifact.sha256, id: check.id, status: observation.status });
           } else {
             const observation = await runGate(home, `${binding.featureId}/v${binding.revision}/${name}`, gate, signal);
+            // These outcomes say nothing about the code. An immutable record would repeat them on every later attempt.
+            if (observation.status === "timeout" || observation.status === "infrastructure") {
+              throw new TransientDeliveryFailure(`Integration check ${check.id} ${observation.status === "timeout" ? "timed out" : "could not run"}`);
+            }
             checks.push({ ...save(binding, name, { expected, observation }), id: check.id, status: observation.status });
           }
         }
@@ -309,17 +314,7 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
           assertActor(delivery.planApprover, planApproval.actor);
           assertActor(approval.actor, planApproval.actor);
         }, signal, retry);
-        const current = git.branch("main");
-        if (!current || !git.contains(current, receipt.mergedSha)) {
-          throw new OperationBlocked("Protected fixture base does not contain the recorded merge");
-        }
-        const archived = save(binding, "completion", {
-          binding, approval, receipt, integrationReport: delivery.report,
-          components: delivery.components.map(({ itemId, sha, pull }) => ({
-            itemId, sha, ...(pull && { pull: pull.number }), lineage: "incorporated",
-          })),
-        });
-        return { phase: "COMPLETED", delivery, mergedSha: receipt.mergedSha, report: archived };
+        return complete(binding, delivery, approval, receipt);
       } catch (error) {
         signal.throwIfAborted();
         return blocked(binding, "merge", retryOrBlockReason(error, "Merge", options.attempt?.() ?? 1), {
@@ -327,7 +322,30 @@ export function deliveryActivities(home: string, git: DisposableGit, apiUrl: str
         }, !retry && error instanceof WriteRejected && error.attempt === 1 ? error.evidence : undefined);
       }
     },
+
+    /** Establish what an interrupted `finish` left behind. Only reads the remote state, so it can never submit a merge. */
+    async reconcileMerge(request: DeliveryRequest, delivery: Delivery, approval: MergeApproval, signal: AbortSignal): Promise<MergeOutcome> {
+      const binding = bindingOf(request);
+      parseDeliveryApproval(binding, delivery, approval);
+      if (!merges.submitted(binding)) return { phase: "NOT_MERGED" };
+      const receipt = await merges.receipt(binding, delivery, signal);
+      return receipt ? complete(binding, delivery, approval, receipt) : { phase: "UNCONFIRMED" };
+    },
   };
+
+  function complete(binding: Binding, delivery: Delivery, approval: MergeApproval, receipt: Receipt): Finished {
+    const current = git.branch("main");
+    if (!current || !git.contains(current, receipt.mergedSha)) {
+      throw new OperationBlocked("Protected fixture base does not contain the recorded merge");
+    }
+    const report = save(binding, "completion", {
+      binding, approval, receipt, integrationReport: delivery.report,
+      components: delivery.components.map(({ itemId, sha, pull }) => ({
+        itemId, sha, ...(pull && { pull: pull.number }), lineage: "incorporated",
+      })),
+    });
+    return { phase: "COMPLETED", delivery, mergedSha: receipt.mergedSha, report };
+  }
 
   function checkPublication(binding: Binding, head: string, headSha: string, base: string, baseSha: string): void {
     approved(binding);

@@ -1,9 +1,17 @@
 import { z } from "zod";
-import { approvalSchema, assertActor, assertDeliveryStrategy } from "@dh/contracts";
+import { approvalSchema, assertActor, assertDeliveryStrategy, checkLimits, planLimits } from "@dh/contracts";
 import type { Approval, Plan } from "@dh/contracts";
 
 export const deliveryEvidenceFailure = "DeliveryEvidenceFailure";
 export const deliveryRetry = { maximumAttempts: 3, maximumInterval: "3 seconds" } as const;
+
+// One Activity runs every required check in sequence and keeps finished results between attempts.
+// Allow the longest approved check set plus container setup. The three-second heartbeat still
+// detects a lost worker, and E05 and E08 also bound the stage by the approved active time.
+const checkStageMs = checkLimits.checks * (checkLimits.timeoutMs + 15_000);
+export const checkStageTimeouts = {
+  startToCloseTimeout: checkStageMs, scheduleToCloseTimeout: checkStageMs * deliveryRetry.maximumAttempts,
+} as const;
 
 export const oid = z.string().regex(/^[a-f0-9]{40}$/);
 export const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -17,7 +25,7 @@ export const bindingSchema = z.strictObject({
   revision: z.int().positive(), planHash: digest, policyHash: digest,
 });
 export const deliveryRequestSchema = bindingSchema.extend({
-  checkpoints: z.array(artifactSchema.extend({ itemId })).min(1).max(16),
+  checkpoints: z.array(artifactSchema.extend({ itemId })).min(1).max(planLimits.workItems),
 });
 export type Binding = z.infer<typeof bindingSchema>;
 export type DeliveryRequest = z.infer<typeof deliveryRequestSchema>;
@@ -66,7 +74,7 @@ export function assertDeliveryApproval(binding: Binding, delivery: Delivery, app
 }
 
 export function orderItems(plan: Plan): Plan["workItems"] {
-  if (plan.workItems.length > 16) throw new Error("E06 supports at most 16 fixture work items");
+  if (plan.workItems.length > planLimits.workItems) throw new Error(`E06 supports at most ${planLimits.workItems} fixture work items`);
   assertDeliveryStrategy(plan);
   const remaining = new Map(plan.workItems.map((item) => {
     itemId.parse(item.id);

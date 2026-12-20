@@ -9,6 +9,8 @@ import { promisify } from "node:util";
 export const fixtureImage = "dev-harness-e03:opencode-2.5.1";
 const label = "io.dev-harness.e03.workspace";
 const maxOutput = 512 * 1024;
+// The relay accepts request bodies up to 192 KiB. Leave room for the frame around them.
+const relayFrame = 200 * 1024;
 const exec = promisify(execFile);
 
 export class DockerFixture {
@@ -107,7 +109,7 @@ export class DockerFixture {
 
   async attach(
     id: string, payload: unknown, signal: AbortSignal,
-    onLine: (line: string) => unknown, duplex = false,
+    onLine: (line: string) => unknown, duplex = false, modelRequests = 0,
   ): Promise<number> {
     signal.throwIfAborted();
     const input = JSON.stringify(payload) + "\n";
@@ -123,9 +125,11 @@ export class DockerFixture {
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     let bytes = 0;
     let overflow = false;
+    // Every model request repeats the whole conversation, so the allowance grows with the approved request count.
+    const limit = maxOutput + modelRequests * relayFrame;
     const account = (chunk: Buffer) => {
       bytes += chunk.length;
-      if (bytes > maxOutput) {
+      if (bytes > limit) {
         overflow = true;
         abort();
       }

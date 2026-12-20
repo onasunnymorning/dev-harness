@@ -2,7 +2,7 @@ import { OpenCodeFixtureAgent } from "@dh/agents/opencode";
 import type { SourceFile } from "@dh/agents";
 import { Planning } from "@dh/planning";
 import { LocalStore } from "@dh/storage";
-import { mapEvidence, redactFindings, runRequestSchema, validateReview } from "./contracts.js";
+import { mapEvidence, redactFindings, repairFeedback, runRequestSchema, validateReview } from "./contracts.js";
 import type {
   ArtifactRef, Attempt, CheckDefinition, CheckResult, Finding, QualityResult, Review, ReviewResult, Run, RunRequest,
 } from "./contracts.js";
@@ -60,7 +60,8 @@ export function qualityActivities(home: string, fixture: Fixture, controls: Cont
         role: number ? "repair" : "implementer", model: { provider: "fixture", id: "coder" },
         context: JSON.stringify({
           task: "Update the synthetic fixture source", approvedPlan: run.planHash, approvedPolicy: run.policyHash,
-          ...(previous && { priorChecks: previous.checks, priorBlockers: previous.review?.unresolved }),
+          // JSON escaping can double the length. The agent request allows 4,096 characters in total.
+          ...(previous && { feedback: repairFeedback(previous, 1_800) }),
         }),
         criteria: run.criteria.map(({ id, description }) => `${id}: ${description}`),
         allowedWrites: [sourcePath], source: { files: readSource(fixture, before) },

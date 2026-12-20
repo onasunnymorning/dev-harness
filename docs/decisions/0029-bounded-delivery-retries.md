@@ -32,6 +32,10 @@ Only the following delivery failures qualify for automatic recovery.
   results with those primary codes. Delivery limits synchronous metadata
   waits to 250 ms so a single lock wait fits inside the three-second
   heartbeat window. The operation lock still fails immediately on contention.
+- An integration check reports `timeout` or `infrastructure`. These outcomes
+  say nothing about the code, so the harness does not archive them. Only
+  `passed` and `failed` results are stored and reused. A result archived
+  with one of these statuses by an earlier version still blocks.
 
 Classification uses status and error codes. The retry diagnostic contains
 the operation and a fixed category or code. Response bodies, nested causes

@@ -53,6 +53,28 @@ export function redactFindings(findings: Finding[]): Finding[] {
   return findings.map((finding) => ({ ...finding, summary: diagnosticNote(finding.summary) }));
 }
 
+/** Describe what the previous attempt got wrong, blocking problems first, within a character limit. */
+export function repairFeedback(previous: Attempt, limit: number): string {
+  const lines = [
+    ...previous.checks.filter(({ status }) => status !== "passed").map(({ id, status }) => `Required check ${id}: ${status}`),
+    ...(previous.review?.unresolved ?? []).map(({ id, criterionId, summary }) => `Open finding ${id} on ${criterionId}: ${summary}`),
+  ];
+  const full = lines.join("\n");
+  if (full.length <= limit) return full;
+  // Give every problem a share, and say how many did not fit.
+  const share = Math.max(80, Math.floor((limit - 40) / lines.length) - 1);
+  const kept: string[] = [];
+  let used = 40;
+  for (const line of lines) {
+    const text = line.length > share ? line.slice(0, share - 1) + "…" : line;
+    if (used + text.length + 1 > limit) break;
+    kept.push(text);
+    used += text.length + 1;
+  }
+  if (kept.length < lines.length) kept.push(`${lines.length - kept.length} more problems omitted`);
+  return kept.join("\n");
+}
+
 export function validateReview(run: Run, sha: string, input: unknown, checks: CheckResult[], prior: Finding[]) {
   const parsed = reviewSchema.parse(input);
   const review = {

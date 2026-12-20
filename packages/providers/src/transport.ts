@@ -1,6 +1,7 @@
 import { request as httpRequest } from "node:http";
 import { z } from "zod";
 import type { ModelRoute } from "@dh/planning";
+import { ModelBudgetError } from "./ledger.js";
 import type { RejectionProof, Tokens } from "./ledger.js";
 
 const maxReply = 192 * 1024;
@@ -143,6 +144,25 @@ export async function verifyOllama(endpoint: Endpoint, route: Extract<ModelRoute
   if (!info.capabilities.includes("completion") || (route.tools && !info.capabilities.includes("tools"))
     || !contexts.some((length) => typeof length === "number" && length >= route.inputLimit + route.outputLimit)) {
     throw new Error("Ollama model lacks the approved tool or context capability");
+  }
+  // The model's maximum says nothing about the context the server allocated. Ollama drops the start of longer prompts.
+  const running = async () => {
+    const reply = await send(endpoint, "/api/ps", "GET", AbortSignal.any([signal, AbortSignal.timeout(3_000)]));
+    if (reply.status !== 200) throw new Error("Ollama running model inventory unavailable");
+    return z.object({ models: z.array(z.object({ name: z.string(), digest: z.string(), context_length: z.int().optional() })) })
+      .parse(JSON.parse(reply.body)).models.find(({ name, digest }) => name === route.model && digest === route.digest);
+  };
+  let loaded = await running();
+  if (!loaded) {
+    // A request without a prompt loads the model and generates nothing. The attempt timeout bounds it.
+    const load = await send(endpoint, "/api/generate", "POST", signal, JSON.stringify({ model: route.model, stream: false }));
+    if (load.status !== 200) throw new Error("Ollama could not load the approved model");
+    loaded = await running();
+  }
+  const required = route.inputLimit + route.outputLimit;
+  if (!loaded?.context_length || loaded.context_length < required) {
+    throw new ModelBudgetError(`Ollama runs the approved model with a context of ${loaded?.context_length ?? "unknown"} tokens. `
+      + `The route needs ${required}. Raise OLLAMA_CONTEXT_LENGTH or lower the approved limits`);
   }
 }
 

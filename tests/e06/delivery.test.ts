@@ -19,7 +19,8 @@ import type { CheckDefinition } from "@dh/quality";
 import { prepareGate } from "@dh/quality/gate";
 import type { Observation } from "@dh/quality/gate";
 import { LocalStore } from "@dh/storage";
-import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
+import { DockerFixture } from "@dh/agents/docker";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { operationKey } from "../../packages/delivery/dist/journal.js";
 import { publishLegacyPlan } from "../e04/legacy-plan.js";
 import { mockGitHub } from "./mock-github.js";
@@ -287,6 +288,60 @@ it("recovers from a transient SQLite operation lock and a lost readiness observa
   expect(api.behavior.createCalls).toBe(1);
   expect(api.readyRequests).toHaveLength(1);
 }, 30_000);
+
+it("reruns an integration check that could not run instead of archiving the outage", async () => {
+  const fixture = await setup("check-outage");
+  const { home, request, api, activities } = fixture;
+  const outage = vi.spyOn(DockerFixture.prototype, "create").mockRejectedValueOnce(new Error("Synthetic Docker outage"));
+  try {
+    await expect(activities.deliver(request, signal)).rejects.toMatchObject({
+      name: "TransientDeliveryFailure", message: "Integration check integration could not run",
+    });
+    const store = new LocalStore(home);
+    try { expect(store.listArtifacts(request.featureId, "e06-v1-")).toEqual([]); } finally { store.close(); }
+    expect(api.behavior.createCalls).toBe(0);
+    expect((await prepare(fixture)).pull.draft).toBe(false);
+  } finally { outage.mockRestore(); }
+}, 30_000);
+
+it("blocks after the last attempt when an integration check still cannot run", async () => {
+  const { home, git, api, request } = await setup("check-outage-final");
+  const outage = vi.spyOn(DockerFixture.prototype, "create").mockRejectedValue(new Error("Synthetic Docker outage"));
+  try {
+    const activities = deliveryActivities(home, git, api.origin, { attempt: () => 3 });
+    await expect(activities.deliver(request, signal)).resolves.toMatchObject({
+      phase: "BLOCKED", reason: expect.stringMatching(/Delivery stopped after 3 attempts. Integration check integration could not run/),
+    });
+    expect(api.behavior.createCalls).toBe(0);
+  } finally { outage.mockRestore(); }
+}, 30_000);
+
+it.each([["hold-after", "COMPLETED"], ["drop-before", "UNCONFIRMED"], ["reject-conflict", "NOT_MERGED"]] as const)(
+  "reconciles an interrupted merge after %s as %s without submitting again", async (fault, phase) => {
+    const fixture = await setup("merge-interrupted");
+    const { api, git, request, activities } = fixture;
+    const delivery = await prepare(fixture);
+    const exact = approval(request, delivery);
+    expect(await activities.reconcileMerge(request, delivery, exact, signal)).toEqual({ phase: "NOT_MERGED" });
+    api.setChecks(delivery.pull.number);
+    api.behavior.mergeFault = fault;
+    const caller = new AbortController();
+    const finishing = activities.finish(request, delivery, exact, caller.signal);
+    if (fault === "hold-after") {
+      void finishing.catch(() => {});
+      await until(() => api.records[0]?.receipt, Boolean);
+      caller.abort(new Error("Synthetic cancellation"));
+      await expect(finishing).rejects.toThrow("Synthetic cancellation");
+    } else await expect(finishing).resolves.toMatchObject({ phase: "BLOCKED" });
+    const outcome = await activities.reconcileMerge(request, delivery, exact, signal);
+    expect(outcome.phase).toBe(phase);
+    if (outcome.phase === "COMPLETED") {
+      expect(outcome.mergedSha).toBe(git.branch("main"));
+      expect(await activities.finish(request, delivery, exact, signal)).toEqual(outcome);
+    } else expect(git.branch("main")).toBe(git.baseSha);
+    expect(api.behavior.mergeCalls).toBe(1);
+  }, 30_000,
+);
 
 it("prioritizes a permanent parallel failure over transient contention after draining other components", async () => {
   const fixture = await setup("parallel-faults", { strategy: "parallel", dependencies: [[], [], []] });

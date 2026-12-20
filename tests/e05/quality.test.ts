@@ -299,6 +299,37 @@ it.each([
   await expect(runGate(home, name, gate, signal)).resolves.toMatchObject({ status, verification: gate.verification });
 }, 15_000);
 
+it("passes when the verifier expects the candidate to reject its input", async () => {
+  const home = mkdtempSync(join(sandbox, "expected-failure-"));
+  const base = [{ path: "src/check.mjs", content: [
+    'import assert from "node:assert/strict";',
+    'export default async ({ run }) => { assert.equal((await run("src/cli.mjs", "bad input")).exitCode, 3); };',
+  ].join("\n") }];
+  const gate = prepareGate({ id: standard.id, ...standard.execution }, base, [...base, { path: "src/cli.mjs", content: "process.exit(3);" }]);
+  await expect(runGate(home, "rejects", gate, signal)).resolves.toMatchObject({ status: "passed", exitCode: 0 });
+}, 15_000);
+
+it("lets the candidate import a protected helper without exposing the check or running the helper as candidate code", async () => {
+  const home = mkdtempSync(join(sandbox, "shared-helper-"));
+  const definition = { id: standard.id, ...standard.execution, protectedPaths: ["src/limits.mjs"] };
+  const limits = { path: "src/limits.mjs", content: "export const limit = 2;" };
+  const cli = { path: "src/cli.mjs", content: [
+    'import { existsSync } from "node:fs";', 'import { limit } from "./limits.mjs";',
+    'console.log(JSON.stringify([limit, existsSync("src/check.mjs")]));',
+  ].join("\n") };
+  const check = (body: string) => ({ path: "src/check.mjs", content: [
+    'import assert from "node:assert/strict";', 'import { limit } from "./limits.mjs";',
+    `export default async ({ read, run }) => { ${body} };`,
+  ].join("\n") });
+  const observes = check('const { stdout } = await run("src/cli.mjs", ""); assert.deepEqual(JSON.parse(stdout), [limit, false]); '
+    + 'assert.equal(await read("src/limits.mjs"), null);');
+  await expect(runGate(home, "shared", prepareGate(definition, [observes, limits], [observes, limits, cli]), signal))
+    .resolves.toMatchObject({ status: "passed" });
+  const runs = check('await run("src/limits.mjs", "");');
+  await expect(runGate(home, "entry", prepareGate(definition, [runs, limits], [runs, limits, cli]), signal))
+    .resolves.toMatchObject({ status: "infrastructure" });
+}, 25_000);
+
 it("requires the exact approved verifier and helper files, including on cached evidence", async () => {
   const home = mkdtempSync(join(sandbox, "check-files-"));
   const base = [

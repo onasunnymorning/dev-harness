@@ -1,7 +1,7 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { OfflineOpenCodeArchitect } from "@dh/agents/architect";
-import { answersSchema, draftSchema, Planning } from "@dh/planning";
+import { answersSchema, draftSchema, Planning, planLimits } from "@dh/planning";
 import type { Answers, Draft, PlanningSession } from "@dh/planning";
 import { harnessHome, LocalStore } from "@dh/storage";
 import { InvalidArgumentError, Option } from "commander";
@@ -57,7 +57,7 @@ async function interview(session: PlanningSession, answers: Answers): Promise<Dr
     if (!workItems) {
       workItems = [];
       const length = count(await ask("Number of work items", "1"));
-      if (length < 1 || length > 30) throw new Error("Enter 1–30 work items");
+      if (length < 1 || length > planLimits.workItems) throw new Error(`Enter 1–${planLimits.workItems} work items`);
       const criteria = acceptanceCriteria.map(({ id }) => id).join("; ");
       for (let i = 0; i < length; i++) {
         const id = `WI-${String(i + 1).padStart(2, "0")}`;

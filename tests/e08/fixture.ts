@@ -93,7 +93,7 @@ export async function until<T>(sample: () => T | Promise<T>, ready: (value: T) =
   throw new Error(`Timed out waiting for E08 fixture. ${logs()}`, { cause: last });
 }
 
-export async function fixture(options: { minutes?: number; badCheck?: boolean; protectedCheck?: boolean; repair?: number; approve?: boolean } = {}) {
+export async function fixture(options: { minutes?: number; badCheck?: boolean; protectedCheck?: boolean; repair?: number; approve?: boolean; scope?: string[] } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "dh-e08-"));
   const home = join(directory, "harness");
   const checks = checkSource(options.badCheck ?? false);
@@ -126,7 +126,7 @@ export async function fixture(options: { minutes?: number; badCheck?: boolean; p
   }));
   const view = await planner.generate(planner.openSession(feature.id), {
     objective: "In summarize, skip malformed JSON lines and still count every valid line by its level",
-    scope: ["Use a try/catch around JSON.parse for each line so later valid lines still contribute", "Keep the current summarize(input) export and existing valid output"],
+    scope: options.scope ?? ["Use a try/catch around JSON.parse for each line so later valid lines still contribute", "Keep the current summarize(input) export and existing valid output"],
     nonGoals: ["Changing the CLI or its required tests", "Streaming input"],
     acceptanceCriteria: [
       { id: "AC-01", description: "Valid JSON lines keep their existing counts by level" },

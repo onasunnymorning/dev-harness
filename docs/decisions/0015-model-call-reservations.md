@@ -1,6 +1,6 @@
 # ADR 0015 — Model call reservations
 
-Status: Accepted for E07
+Status: Accepted for E07. [ADR 0032](0032-unpaid-attempt-restart.md) adds the restart of unpaid attempts.
 
 Temporal owns execution and retries. A host SQLite ledger records stable
 attempt and call IDs and the model resources reserved against a feature.

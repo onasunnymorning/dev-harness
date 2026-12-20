@@ -185,7 +185,7 @@ export class OpenCodeFixtureAgent implements CodingAgent {
           }
           protocol.receive(line, emit);
           return undefined;
-        } : (line) => protocol.receive(line, emit), Boolean(relay));
+        } : (line) => protocol.receive(line, emit), Boolean(relay), relay ? input.budget.maxRequests : 0);
         const output = protocol.result;
         if (output?.limited) throw new ProtocolFailure("Fixture request budget exhausted");
         if (output?.failed) throw new ProtocolFailure("Fixture provider failed");

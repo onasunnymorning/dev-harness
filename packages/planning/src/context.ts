@@ -28,8 +28,9 @@ export function readBase(root: string, branch?: string): { baseBranch: string; b
     const baseSha = git(root, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]).trim();
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseSha)) throw new Error("Invalid commit ID");
     return { baseBranch: value, baseSha };
-  } catch {
-    throw new Error("Cannot resolve the local base branch. Select an existing branch with --base.");
+  } catch (cause) {
+    // Keep the cause so callers can tell a Git timeout from a missing branch.
+    throw new Error("Cannot resolve the local base branch. Select an existing branch with --base.", { cause });
   }
 }
 
