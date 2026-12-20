@@ -1,5 +1,17 @@
 # Developer Harness
 
+Developer Harness (`dh`) turns an approved feature plan into a reviewed, tested pull request. Coding agents propose changes in offline containers. Trusted code runs the checks, enforces the limits and recovers from crashes. You approve the plan, and later the exact result before it merges.
+
+[![System drawing of the CLI, Temporal workflow, worker, offline containers, models and delivery target](docs/architecture/system.svg)](docs/architecture/README.md)
+
+- **[Overview](docs/README.md)**: the problem, how the harness solves it, and what works today
+- **[Architecture](docs/architecture/README.md)**: components, trust boundaries, states and recovery
+- **[Decision index](docs/decisions/README.md)**: all ADRs by topic
+
+The end-to-end flow is an MVP. It runs on disposable repositories with a mock GitHub API.
+
+## What each epic added
+
 E01 provides the workspace, contracts, local storage, repository registration, and a persistent Temporal development server. E02 adds a durable fixture workflow with two approval gates. E03 adds a provider-neutral agent contract and an offline OpenCode fixture. E04 adds the interactive planning and approval commands. E05 adds deterministic checks, independent review, and bounded repair for an approved fixture plan. E06 adds Git delivery against a mock GitHub API. E07 adds approved model routing, cloud provider mocks, and live local Ollama. E08 connects these stages in one reported execution with a local inbox and an active-time budget. See [PLAN.md](PLAN.md) for the MVP specification and [the ADRs](docs/decisions/) for implementation decisions.
 
 ## Set up the checkout
