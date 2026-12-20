@@ -6,6 +6,7 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { registerPlanning } from "./planning.js";
 import { registerExecution } from "./execution.js";
+import { registerProject } from "./project.js";
 
 function repositoryRoot(path: string): string {
   const env = Object.fromEntries(
@@ -52,6 +53,7 @@ repo.command("list")
   .description("List registered working trees")
   .action(() => console.log(JSON.stringify(withStore((store) => store.listRepositories()))));
 
+registerProject(program, repo, repositoryRoot);
 registerPlanning(program, () => repositoryRoot("."));
 registerExecution(program);
 

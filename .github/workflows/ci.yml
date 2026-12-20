@@ -58,9 +58,9 @@ jobs:
       - name: Build the isolated OpenCode fixture
         run: pnpm e03:image
 
-      - name: Temporal recovery and E02–E07 fixture suites
+      - name: Temporal recovery, E02–E07 fixture and E09 project suites
         run: |
-          for suite in test:temporal test:e02 test:e03 test:e04 test:e05 test:e06 test:e07; do
+          for suite in test:temporal test:e02 test:e03 test:e04 test:e05 test:e06 test:e07 test:e09; do
             pnpm "$suite"
           done
 

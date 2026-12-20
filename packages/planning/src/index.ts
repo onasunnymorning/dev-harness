@@ -8,7 +8,7 @@ import type { LocalStore, PlanApproval, PublishedPlan } from "@dh/storage";
 import { parse } from "yaml";
 import { z } from "zod";
 import { collectContext, readBase } from "./context.js";
-import { assertPolicy, digest, readPolicy } from "./policy.js";
+import { assertPolicy, digest, projectPolicy, readPolicy } from "./policy.js";
 import type { PlanningPolicy } from "./policy.js";
 
 const planFields = planSchema.shape;
@@ -31,7 +31,9 @@ export type Draft = z.infer<typeof draftSchema>;
 export type Answers = z.infer<typeof answersSchema>;
 export type { PublishedPlan };
 export { planLimits } from "@dh/contracts";
-export { checkExecutionSchema, parsePlanningPolicy } from "./policy.js";
+export { checkExecutionSchema, parsePlanningPolicy, projectPolicy } from "./policy.js";
+export type { ProjectPolicy } from "./projects.js";
+export { readBase } from "./context.js";
 export type { PlanningPolicy } from "./policy.js";
 export { modelRoles, modelRoutingSchema } from "./models.js";
 export type { ModelRoute, ModelRouting } from "./models.js";
@@ -69,6 +71,7 @@ function bullets(values: string[]): string[] {
 
 function render(plan: Plan, binding: PublishedPlan, policy: PlanningPolicy): string {
   const routing = policy.modelRouting;
+  const project = projectPolicy(policy, plan.repository.id);
   return [
     `# ${plan.featureId} · Plan v${plan.revision}`, "",
     `Plan SHA-256: ${binding.planHash}`,
@@ -88,6 +91,15 @@ function render(plan: Plan, binding: PublishedPlan, policy: PlanningPolicy): str
     ...bullets(policy.requiredChecks.map(({ id, command, execution }) => execution
       ? `${id}: ${JSON.stringify(execution.argv)} · ${execution.timeoutMs} ms · covers ${execution.criteria.join(", ")}`
       : `${id}: ${command}`)), "",
+    ...(project ? [
+      "## Project scope and checks from trusted policy", "",
+      ...bullets([
+        `Agents may change: ${project.writablePaths.join(", ")}`,
+        `Protected: ${project.protectedPaths.join(", ") || "no extra paths"}, plus dependency manifests, agent rules and dot directories`,
+        ...project.checks.map(({ id, argv, timeoutMs, criteria }) =>
+          `${id}: ${JSON.stringify(argv)} · ${timeoutMs} ms · covers ${criteria?.join(", ") ?? "every criterion"}`),
+      ]), "",
+    ] : []),
     "## Risks", "", ...bullets(plan.risks), "",
     "## Budget and approvals", "",
     `- Active time: ${plan.budget.maxActiveMinutes} minutes`,

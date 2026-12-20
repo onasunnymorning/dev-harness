@@ -1,6 +1,6 @@
 # Developer Harness
 
-E01 provides the workspace, contracts, local storage, repository registration, and a persistent Temporal development server. E02 adds a durable fixture workflow with two approval gates. E03 adds a provider-neutral agent contract and an offline OpenCode fixture. E04 adds the interactive planning and approval commands. E05 adds deterministic checks, independent review, and bounded repair for an approved fixture plan. E06 adds Git delivery against a mock GitHub API. E07 adds approved model routing, cloud provider mocks, and live local Ollama. E08 connects these stages in one reported execution with a local inbox and an active-time budget. See [PLAN.md](PLAN.md) for the MVP specification and [the ADRs](docs/decisions/) for implementation decisions.
+E01 provides the workspace, contracts, local storage, repository registration, and a persistent Temporal development server. E02 adds a durable fixture workflow with two approval gates. E03 adds a provider-neutral agent contract and an offline OpenCode fixture. E04 adds the interactive planning and approval commands. E05 adds deterministic checks, independent review, and bounded repair for an approved fixture plan. E06 adds Git delivery against a mock GitHub API. E07 adds approved model routing, cloud provider mocks, and live local Ollama. E08 connects these stages in one reported execution with a local inbox and an active-time budget. E09 runs the same workflow on a real pnpm repository, with a scripted agent, and ends with a local branch. See [PLAN.md](PLAN.md) for the MVP specification and [the ADRs](docs/decisions/) for implementation decisions.
 
 ## Set up the checkout
 
@@ -62,7 +62,7 @@ The first two checks need no listener. Both Temporal suites launch their own loo
 
 ### GitHub Actions
 
-The [CI workflow](.github/workflows/ci.yml) runs typechecking and all E01–E08
+The [CI workflow](.github/workflows/ci.yml) runs typechecking and all E01–E09
 suites for pull requests into `main` and after updates to `main`. Its
 `Harness tests` check uses a GitHub-hosted Linux ARM64 runner, the offline
 OpenCode image, and a cloud-disabled loopback Ollama server. The hosted live
@@ -328,3 +328,69 @@ completed. If its outcome is unconfirmed, the reason says so. See
 
 See ADRs [0016](docs/decisions/0016-reported-feature-workflow.md) and
 [0017](docs/decisions/0017-execution-reports-and-inbox.md).
+
+## Run on a real repository
+
+E09 works on a private copy of a registered pnpm repository. It stops with an
+accepted local branch and never pushes, opens a PR or merges. **The agent is
+scripted and nothing reviews the change yet**, so use it to test the setup.
+
+Docker must be running. Copy the base commit and build the offline check image:
+
+```sh
+pnpm dh repo prepare ~/Code/my-project --base main
+```
+
+The build downloads the dependencies in the committed lockfile. Run the command
+again when the base branch moves. Each set of manifests has its own image of about
+1 GB. Remove old ones with `docker image rm`. Then add the printed
+repository ID to `$DH_HOME/config/planning-policy.json`:
+
+```json
+{
+  "schemaVersion": 1,
+  "limits": { "maxActiveMinutes": 60, "maxModelSpendUsdCents": 0, "maxRepairCycles": 3 },
+  "allowedStrategies": ["single"],
+  "requireAtomicForMultiple": true,
+  "requiredChecks": [],
+  "projects": [{
+    "repository": "<repository ID>",
+    "writablePaths": ["apps/**", "packages/**", "tests/**", "docs/**"],
+    "protectedPaths": ["tests/unit/contracts.test.ts"],
+    "checks": [
+      { "id": "typecheck", "argv": ["pnpm", "typecheck"], "timeoutMs": 240000 },
+      { "id": "tests", "argv": ["pnpm", "test"], "timeoutMs": 240000 }
+    ]
+  }]
+}
+```
+
+A path is either exact or a directory followed by `/**`. CI configuration, agent
+rules and dependency manifests are always protected. A check without `criteria`
+covers every acceptance criterion. Checks have no network or Docker access, so
+leave suites that need them to CI.
+
+Create and approve a plan with one work item. Write the scripted change as
+complete file contents, where `null` deletes a file. Each repair uses the next attempt:
+
+```json
+{ "attempts": [{ "files": { "docs/note.md": "A scripted change\n" } }] }
+```
+
+Start Temporal and the worker, then run the plan from another shell:
+
+```sh
+pnpm e09:worker "${DH_HOME:-$HOME/.developer-harness}" "$PWD/agent.json" project
+```
+
+```sh
+pnpm dh run FEAT-001 --task-queue project
+pnpm dh logs FEAT-001 --follow
+pnpm dh report FEAT-001
+pnpm dh branch FEAT-001
+```
+
+`dh branch` prints a `git fetch` command that copies the branch into your
+repository. Run `pnpm test:e09` to verify E09 on a copy of this repository.
+See ADRs [0034](docs/decisions/0034-real-project-repositories.md) and
+[0035](docs/decisions/0035-project-check-environment.md) for the boundaries.

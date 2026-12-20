@@ -6,7 +6,8 @@
     ".": "./dist/contracts.js",
     "./activities": "./dist/activities.js",
     "./fixture": "./dist/fixture.js",
-    "./gate": "./dist/gate.js"
+    "./gate": "./dist/gate.js",
+    "./project": "./dist/project.js"
   },
   "dependencies": {
     "@dh/agents": "workspace:*",

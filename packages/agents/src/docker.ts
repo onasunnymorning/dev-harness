@@ -12,6 +12,8 @@ const maxOutput = 512 * 1024;
 // The relay accepts request bodies up to 192 KiB. Leave room for the frame around them.
 const relayFrame = 200 * 1024;
 const exec = promisify(execFile);
+export const environmentLabel = "io.dev-harness.project.environment";
+export const projectImage = (digest: string) => `dev-harness-project:${digest.slice(0, 32)}`;
 
 export class DockerFixture {
   private readonly config = mkdtempSync(join(tmpdir(), "dh-e03-docker-"));
@@ -86,6 +88,49 @@ export class DockerFixture {
     ]);
     if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("Invalid fixture container ID");
     return id;
+  }
+
+  /** Return the ID of the prepared check image, or undefined when it has not been built. */
+  async projectImage(digest: string): Promise<string | undefined> {
+    if (!/^[a-f0-9]{64}$/.test(digest)) throw new Error("Invalid project environment");
+    const id = await this.docker(["image", "ls", "--quiet", "--no-trunc", "--filter", `reference=${projectImage(digest)}`]);
+    if (!id) return undefined;
+    if (!/^sha256:[a-f0-9]{64}$/.test(id)
+      || await this.docker(["image", "inspect", "--format", `{{index .Config.Labels "${environmentLabel}"}}`, id]) !== digest) {
+      throw new Error("The project check image does not match its environment");
+    }
+    return id;
+  }
+
+  /** Create an offline container for a project's own commands. Only its two memory-backed folders are writable. */
+  async createProject(workspace: string, image: string): Promise<string> {
+    const id = await this.docker([
+      "container", "create", "--interactive", "--init", "--pull=never", "--platform=linux/arm64",
+      "--name", this.name(workspace), "--label", `${label}=${workspace}`,
+      "--network=none", "--read-only", "--user=1000:1000", "--cap-drop=ALL",
+      "--security-opt=no-new-privileges", "--memory=3g", "--memory-swap=3g", "--cpus=4", "--pids-limit=512",
+      "--tmpfs=/workspace:rw,nosuid,nodev,size=1g,mode=1777", "--tmpfs=/tmp:rw,nosuid,nodev,size=512m,mode=1777",
+      "--log-driver=none", image,
+    ]);
+    if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("Invalid fixture container ID");
+    return id;
+  }
+
+  /** Send one JSON input and pass on raw output. The exit code here is the client's. Confirm it with `exited`. */
+  async stream(id: string, payload: unknown, signal: AbortSignal, onOutput: (chunk: Buffer) => void): Promise<number> {
+    signal.throwIfAborted();
+    if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("Invalid fixture container ID");
+    const child = spawn("docker", [...this.args, "container", "start", "-ai", id], {
+      env: this.env, stdio: ["pipe", "pipe", "pipe"], signal, killSignal: "SIGKILL",
+    });
+    child.stdout.on("data", onOutput);
+    child.stderr.on("data", onOutput);
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify(payload) + "\n");
+    const [code] = await once(child, "close");
+    signal.throwIfAborted();
+    if (typeof code !== "number") throw new Error("Docker attachment ended without a status");
+    return code;
   }
 
   capture(id: string, payload: unknown, signal: AbortSignal): Promise<{ exitCode: number; stdout: string; stderr: string }> {
