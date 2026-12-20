@@ -6,7 +6,8 @@
     ".": "./dist/contracts.js",
     "./activities": "./dist/activities.js",
     "./git": "./dist/git.js",
-    "./github": "./dist/github.js"
+    "./github": "./dist/github.js",
+    "./project": "./dist/project.js"
   },
   "dependencies": {
     "@dh/contracts": "workspace:*",

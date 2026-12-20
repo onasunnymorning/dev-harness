@@ -111,6 +111,9 @@ function verify(store: LocalStore, snapshot: Snapshot, publishing: boolean): Pic
       coverage.push({ criterionId: mapping.criterionId, checks, review: mapping.review, integrationChecks: [] });
     }
   }
+  if (snapshot.localBranch && (!acceptance || snapshot.localBranch.sha !== attempts.at(-1)?.sha)) {
+    throw new Error("Local branch does not match the accepted candidate");
+  }
   if (delivery) {
     const { data } = scoped(store, binding, delivery.report);
     if (data.baseSha !== baseSha || data.integrationSha !== delivery.integrationSha
@@ -247,6 +250,10 @@ export function renderReport(report: ExecutionReport): string {
     ...report.coverage.map(({ criterionId, checks, review, integrationChecks }) =>
       `- ${criterionId} · ${checks.map(({ id }) => md(id)).join(", ")} passed · review \`${review.artifact}\``
       + (integrationChecks.length ? ` · integration ${integrationChecks.map(md).join(", ")}` : "")),
+    ...(report.localBranch ? [
+      "## Local branch", "", `\`${report.localBranch.name}\` at \`${report.localBranch.sha}\``,
+      `Nothing was pushed, opened as a PR or merged. \`dh branch ${binding.featureId}\` shows how to fetch it.`,
+    ] : []),
     ...(delivery ? [
       "## Delivery", "", `Integration \`${delivery.integrationSha}\` · evidence \`${delivery.evidenceHash}\``,
       `- Final ${pullLink(delivery.pull)}`,

@@ -5,6 +5,8 @@ import { z } from "zod";
 import { assertDeliveryStrategy, assertPlanLimits, checkLimits } from "@dh/contracts";
 import type { Plan } from "@dh/contracts";
 import { modelRoutingSchema } from "./models.js";
+import { projectsSchema } from "./projects.js";
+import type { ProjectPolicy } from "./projects.js";
 
 export const checkExecutionSchema = z.strictObject({
   argv: z.tuple([
@@ -28,6 +30,7 @@ const policySchema = z.strictObject({
   allowedStrategies: z.array(z.enum(["single", "stacked", "parallel"])).min(1).max(3),
   requireAtomicForMultiple: z.boolean(),
   modelRouting: modelRoutingSchema.optional(),
+  projects: projectsSchema.optional(),
   requiredChecks: z.array(z.strictObject({
     id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
     command: z.string().min(1).max(512),
@@ -63,6 +66,10 @@ export function readPolicy(home: string) {
   return { policy, bytes, hash: digest(bytes) };
 }
 
+export function projectPolicy(policy: PlanningPolicy, repositoryId: string): ProjectPolicy | undefined {
+  return policy.projects?.find(({ repository }) => repository === repositoryId);
+}
+
 export function assertPolicy(plan: Plan, policy: PlanningPolicy): void {
   for (const key of Object.keys(policy.limits) as (keyof PlanningPolicy["limits"])[]) {
     if (plan.budget[key] > policy.limits[key]) throw new Error(`Plan budget exceeds trusted policy for ${key}`);
@@ -78,5 +85,15 @@ export function assertPolicy(plan: Plan, policy: PlanningPolicy): void {
     if (check.execution?.criteria.some((id) => !ids.has(id))) {
       throw new Error(`Check ${check.id} maps to an unknown acceptance criterion`);
     }
+  }
+  const project = projectPolicy(policy, plan.repository.id);
+  if (!project) return;
+  // A project run does not execute fixture checks. Refuse the combination instead of skipping a required check.
+  if (policy.requiredChecks.length) {
+    throw new Error("Trusted policy lists requiredChecks, which project runs cannot execute. Use the project's own checks or a separate DH_HOME");
+  }
+  for (const check of project.checks) {
+    const unknown = check.criteria?.find((id) => !ids.has(id));
+    if (unknown) throw new Error(`Check ${check.id} maps to an unknown acceptance criterion ${unknown}`);
   }
 }

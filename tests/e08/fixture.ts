@@ -60,7 +60,7 @@ function checkSource(badCheck: boolean) {
   ].join("\n");
 }
 
-function launch(command: string, args: string[], env: NodeJS.ProcessEnv) {
+export function launch(command: string, args: string[], env: NodeJS.ProcessEnv) {
   const child = spawn(command, args, { env, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";
   for (const stream of [child.stdout, child.stderr]) stream.setEncoding("utf8").on("data", (chunk: string) => {
@@ -186,7 +186,7 @@ export async function temporal() {
         taskQueue, workflowId: executionId(binding), workflowExecutionTimeout: "5 minutes", args: [binding],
       });
     },
-    cli(s: Awaited<ReturnType<typeof fixture>>, ...args: string[]) {
+    cli(s: { home: string }, ...args: string[]) {
       return exec(process.execPath, [cliMain, ...args], { env: { ...process.env, DH_HOME: s.home, DH_TEMPORAL_ADDRESS: address } });
     },
     async close() {

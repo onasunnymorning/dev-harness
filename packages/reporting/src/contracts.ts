@@ -51,6 +51,7 @@ export type Snapshot = {
   decisions: Decision[];
   planApproval: ArtifactRef;
   acceptance?: ArtifactRef;
+  localBranch?: { name: string; sha: string };
   delivery?: Delivery;
   mergeApproval?: MergeApproval;
   mergedSha?: string;

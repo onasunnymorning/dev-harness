@@ -4,7 +4,7 @@ import { readOnlyOpenCode } from "@dh/agents/architect";
 import type { CodingAgent } from "@dh/agents";
 import { ExecutionApprovalError, Planning } from "@dh/planning";
 import { ModelLedger, RoutedCodingAgent } from "@dh/providers";
-import { qualityPipeline } from "@dh/quality/activities";
+import { fixtureWorkspace, qualityPipeline } from "@dh/quality/activities";
 import { artifactSchema, bindingSchema, branchFor, deliveryEvidenceFailure } from "@dh/delivery";
 import type { ArtifactRef, Binding, Delivery, MergeApproval, MergeRetry } from "@dh/delivery";
 import { deliveryActivities, DeliveryEvidenceFailure, deliveryStore } from "@dh/delivery/activities";
@@ -26,11 +26,17 @@ type Options = {
   agent?: Pick<CodingAgent, "execute" | "recover">;
 };
 
-function policyFailure(type: PolicyFailureType): ApplicationFailure {
+export type LoadedExecution = {
+  run: Run; modelLimitCents: number; planApprover: string; planApproval: ArtifactRef;
+  /** The execution ends with an accepted branch in the private clone. It creates no PR and merges nothing. */
+  localBranch?: string;
+};
+
+export function policyFailure(type: PolicyFailureType): ApplicationFailure {
   return ApplicationFailure.nonRetryable(policyFailureReasons[type], type);
 }
 
-async function heartbeat<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+export async function heartbeat<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const context = Context.current();
   context.heartbeat();
   const timer = setInterval(() => context.heartbeat(), 250);
@@ -89,8 +95,8 @@ export function executionActivities(home: string, git: DisposableGit, mockApi: s
   }
 
   const quality = qualityPipeline(home, {
-    repositoryId: git.id, baseSha: git.baseSha, artifactPrefix: "e08",
-    snapshot: (sha) => git.snapshot(sha),
+    ...fixtureWorkspace(home, { repositoryId: git.id, baseSha: git.baseSha }, (sha) => git.snapshot(sha)),
+    artifactPrefix: "e08",
     diff(sha) {
       assertScope(sha);
       return git.diff(git.baseSha, sha);
@@ -188,14 +194,14 @@ export function executionActivities(home: string, git: DisposableGit, mockApi: s
   }
 
   return {
-    load(input: Binding) {
+    load(input: Binding): Promise<LoadedExecution> {
       return heartbeat(async () => {
         try {
           const binding = bindingSchema.parse(input);
           const { plan, policy, approval } = selected().approved(binding);
           const run = await quality.load(binding);
           if (git.branch("main") !== run.baseSha || run.checks.some(({ argv, protectedPaths }) =>
-            [argv[1], ...(protectedPaths ?? [])].some((path) => path === featureSource || !baseFiles.has(path)))) {
+            [argv[1]!, ...(protectedPaths ?? [])].some((path) => path === featureSource || !baseFiles.has(path)))) {
             throw new Error("Checks must use protected files from the approved fixture base");
           }
           const routing = policy.modelRouting;
@@ -262,11 +268,11 @@ export function executionActivities(home: string, git: DisposableGit, mockApi: s
   };
 }
 
-function asBinding({ featureId, revision, planHash, policyHash }: Binding): Binding {
+export function asBinding({ featureId, revision, planHash, policyHash }: Binding): Binding {
   return { featureId, revision, planHash, policyHash };
 }
 
-class OpenPlan {
+export class OpenPlan {
   constructor(private readonly home: string) {}
 
   approved(binding: Binding) {

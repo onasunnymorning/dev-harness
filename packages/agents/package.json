@@ -6,7 +6,9 @@
     ".": "./dist/index.js",
     "./opencode": "./dist/opencode.js",
     "./architect": "./dist/architect.js",
-    "./docker": "./dist/docker.js"
+    "./docker": "./dist/docker.js",
+    "./environment": "./dist/environment.js",
+    "./scripted": "./dist/scripted.js"
   },
   "dependencies": { "@dh/contracts": "workspace:*", "@dh/storage": "workspace:*", "zod": "4.6.7" }
 }

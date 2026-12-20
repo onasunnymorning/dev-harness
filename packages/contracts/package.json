@@ -5,7 +5,8 @@
   "exports": {
     ".": "./dist/index.js",
     "./canonical": "./dist/canonical.js",
-    "./redaction": "./dist/redaction.js"
+    "./redaction": "./dist/redaction.js",
+    "./project": "./dist/project.js"
   },
   "dependencies": {
     "yaml": "2.9.1",

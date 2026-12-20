@@ -52,7 +52,7 @@ export async function ReportedFeatureWorkflow(input: Binding): Promise<Execution
   }
   let status: ExecutionStatus = { binding, phase: "EXECUTING" };
   setHandler(statusQuery, () => status);
-  const { run, planApproval, planApprover, modelLimitCents } = await load(binding);
+  const { run, planApproval, planApprover, modelLimitCents, localBranch } = await load(binding);
   const attempts: Attempt[] = [];
   const proposals: Proposal[] = [];
   const decisions: Decision[] = [];
@@ -98,6 +98,7 @@ export async function ReportedFeatureWorkflow(input: Binding): Promise<Execution
       baseSha: run.baseSha, itemId: run.itemId, criteria: run.criteria, attempts, proposals, decisions, planApproval,
       ...(acceptance && { acceptance }), ...(delivery && { delivery }), ...(mergeApproval && { mergeApproval }),
       ...(deliveryOutcome && { deliveryOutcome }), ...(mergedSha && { mergedSha }),
+      ...(localBranch && acceptance && { localBranch: { name: localBranch, sha: attempts.at(-1)!.sha } }),
       ...(summary && { reason: summary }), ...(options && { options }),
     };
     const report = await activities.report(++generation, snapshot);
@@ -207,6 +208,10 @@ export async function ReportedFeatureWorkflow(input: Binding): Promise<Execution
   try {
     const stopped = await quality();
     if (stopped) return stopped;
+    if (localBranch) {
+      stage = "local branch";
+      return await end("COMPLETED");
+    }
     const pending = { ...binding, checkpoints: [{ ...acceptance!, itemId: run.itemId }] };
     request = pending;
     const pushed = await active("DELIVERING", "integration and pull request", () => deliver(pending));

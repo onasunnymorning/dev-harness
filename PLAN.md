@@ -1,6 +1,6 @@
 # Developer Harness — MVP specification v0.1
 
-E01–E07 are approved. E08 is verified and awaiting review.
+E01–E07 are approved. E08 is verified and awaiting review. E09 is implemented and awaiting review.
 
 ## 1. Objective
 Build a local-first, vendor-independent software delivery harness that converts an approved feature plan into reviewed, tested pull requests, recovers from interruptions, and requests human input only at approval or exception gates. Own orchestration, policies and evidence, not the coding intelligence.
@@ -473,6 +473,41 @@ assertion was too weak and has been corrected. See ADRs
 [0031](docs/decisions/0031-interrupted-merge-reconciliation.md),
 [0032](docs/decisions/0032-unpaid-attempt-restart.md) and
 [0033](docs/decisions/0033-check-execution-limits.md).
+
+### E09 — Real repositories, local only
+- [x] Copy a registered repository into a private clone and never write to the original.
+- [x] Enforce approved writable and protected paths on the candidate commit.
+- [x] Run the repository's own commands in an offline image with its dependencies.
+- [x] Give repair attempts the output of failed checks.
+- [x] End a run with an accepted local branch, without a PR or merge.
+
+E09 uses a scripted agent and has no reviewer. In a copy of this repository, the
+repository's own typecheck caught a type error, the compiler output reached the
+repair attempt, and the corrected change passed the typecheck and tests. The source
+repository's files stayed identical. Other cases refused protected, manifest and
+out-of-scope changes, recovered from a worker killed during a check, stopped when
+the base moved or had no check image, and confirmed that checks run offline with a
+read-only system. All 46 E09 tests and 209 other tests passed on Node 22.23.5 and
+Temporal CLI 1.11.0. The project image uses the pinned Node 24.24.0. The live Ollama
+suite, the five E08 end-to-end tests and the changed CI workflow did not run. See ADRs
+[0034](docs/decisions/0034-real-project-repositories.md) and
+[0035](docs/decisions/0035-project-check-environment.md).
+
+### E10 — Real coding model and reviewer
+- [ ] Connect an authorized model for implementation and a different one for review.
+- [ ] Raise the request, time and output limits, and let the agent search the repository.
+- [ ] Give the agent the project rules without silently skipping large files.
+- [ ] Block a deliberately wrong change through review.
+
+After E10, use the harness for a first feature on this repository: `dh doctor`,
+which checks the local Node, pnpm, Docker and Temporal setup. The user opens the PR.
+
+### E11 — GitHub delivery
+- [ ] Push the accepted branch and open one draft PR without duplicates after a restart.
+- [ ] Wait for the required CI result on the exact commit.
+- [ ] Verify that the user's merge contains the approved commit.
+
+The user merges on GitHub at first. Start with a disposable test repository.
 
 ## 12. Acceptance tests
 | ID | Scenario | Expected result |

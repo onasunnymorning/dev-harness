@@ -1,6 +1,5 @@
 import { z } from "zod";
 import { redactCredentials } from "@dh/contracts/redaction";
-import type { checkExecutionSchema } from "@dh/planning";
 
 export const revisionHash = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -12,7 +11,7 @@ export const runRequestSchema = z.strictObject({
   revision: z.int().positive(), planHash: digest, policyHash: digest,
 });
 export type RunRequest = z.infer<typeof runRequestSchema>;
-export type CheckDefinition = { id: string } & z.infer<typeof checkExecutionSchema>;
+export type CheckDefinition = { id: string; argv: string[]; timeoutMs: number; criteria: string[]; protectedPaths?: string[] | undefined };
 export type Run = RunRequest & {
   baseSha: string; itemId: string; criteria: { id: string; description: string }[];
   checks: CheckDefinition[]; maxRepairCycles: number; activeMs: number;
@@ -51,6 +50,18 @@ function diagnosticNote(text: string): string {
 
 export function redactFindings(findings: Finding[]): Finding[] {
   return findings.map((finding) => ({ ...finding, summary: diagnosticNote(finding.summary) }));
+}
+
+/** Shorten text to whole lines from its start and end, with more room for the end. */
+export function excerpt(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const marker = "[output omitted]\n";
+  const room = limit - marker.length;
+  const start = text.slice(0, Math.floor(room / 3));
+  const end = text.slice(text.length - Math.floor(2 * room / 3));
+  // A single very long line has no line break to cut at.
+  const cut = end.indexOf("\n") + 1;
+  return start.slice(0, start.lastIndexOf("\n") + 1 || undefined) + marker + end.slice(cut < end.length ? cut : 0);
 }
 
 /** Describe what the previous attempt got wrong, blocking problems first, within a character limit. */

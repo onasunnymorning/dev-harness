@@ -163,6 +163,9 @@ export const planLimits = { workItems: 16, criteria: 32, criterionLength: 512 } 
 // The check stage runs every required check in one Activity. Its timeout derives from these bounds.
 export const checkLimits = { checks: 40, timeoutMs: 30_000 } as const;
 
+// Project checks run a repository's own commands. Their total stays below the same stage timeout.
+export const projectCheckLimits = { checks: 8, timeoutMs: 600_000, totalMs: 1_500_000 } as const;
+
 // Like the delivery strategy below, these limits stay outside the schema so archived revisions remain readable.
 export function assertPlanLimits(plan: Plan): void {
   const { workItems, acceptanceCriteria } = plan;

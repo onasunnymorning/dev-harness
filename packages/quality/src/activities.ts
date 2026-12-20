@@ -1,6 +1,8 @@
 import { OpenCodeFixtureAgent } from "@dh/agents/opencode";
 import type { SourceFile } from "@dh/agents";
 import { Planning } from "@dh/planning";
+import type { PlanningPolicy } from "@dh/planning";
+import type { Plan } from "@dh/contracts";
 import { LocalStore } from "@dh/storage";
 import { mapEvidence, redactFindings, repairFeedback, runRequestSchema, validateReview } from "./contracts.js";
 import type {
@@ -9,7 +11,6 @@ import type {
 import { candidateDiff, createCandidate, publishCandidate, readSource, sourcePath, valueSource } from "./fixture.js";
 import type { Fixture } from "./fixture.js";
 import { prepareGate, runGate, verifyObservation } from "./gate.js";
-import type { Observation } from "./gate.js";
 import { OfflineFixtureReviewer } from "./reviewer.js";
 import type { Reviewer } from "./reviewer.js";
 
@@ -17,13 +18,20 @@ type ReviewRecord = {
   binding: ReturnType<typeof bind>; review: Review; prior: Finding[];
   checks: CheckResult[]; unresolved: Finding[]; advisories: Finding[];
 };
-type CheckRecord = { binding: ReturnType<typeof bind>; checkId: string; observation: Observation };
+type Observed = { status: CheckResult["status"] };
+type CheckRecord = { binding: ReturnType<typeof bind>; checkId: string; observation: Observed };
+/** One required check on one candidate: run it, or confirm that saved evidence still applies. */
+export type CheckGate = {
+  run(key: string, signal: AbortSignal): Promise<Observed>;
+  verify(observation: unknown): Observed;
+};
 type Controls = { persistentFailure?: boolean; reviewer?: Reviewer };
-type QualityWorkspace = {
-  repositoryId: string;
-  baseSha: string;
+export type QualityWorkspace = {
   artifactPrefix: "e05" | "e08";
-  snapshot(sha: string): SourceFile[];
+  /** Return the approved checks, or throw when this workspace does not support the plan. */
+  select(plan: Plan, policy: PlanningPolicy): CheckDefinition[];
+  /** Prepare a candidate once. The result creates the gate for each check on it. */
+  gates(run: Run, sha: string): (check: CheckDefinition) => CheckGate;
   diff(sha: string): string;
   publish(run: Run, sha: string): void;
 };
@@ -39,12 +47,40 @@ function same(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+/** Support for the disposable fixtures: isolated verifiers on one known base. */
+export function fixtureWorkspace(
+  home: string, fixture: { repositoryId: string; baseSha: string }, snapshot: (sha: string) => SourceFile[],
+): Pick<QualityWorkspace, "select" | "gates"> {
+  return {
+    select(plan, policy) {
+      if (plan.repository.id !== fixture.repositoryId || plan.repository.baseBranch !== "main"
+        || plan.repository.baseSha !== fixture.baseSha) {
+        throw new Error("Quality execution requires one work item and the approved disposable fixture base");
+      }
+      return policy.requiredChecks.map(({ id, execution }) => {
+        if (!execution) throw new Error(`Required check ${id} needs an approved executable definition`);
+        return { id, ...execution };
+      });
+    },
+    gates(run, sha) {
+      const files = snapshot(sha);
+      const base = snapshot(run.baseSha);
+      return (check) => {
+        const gate = prepareGate(check, base, files);
+        return {
+          run: (key, signal) => runGate(home, key, gate, signal),
+          verify: (observation) => verifyObservation(observation, gate.verification),
+        };
+      };
+    },
+  };
+}
+
 export function qualityActivities(home: string, fixture: Fixture, controls: Controls = {}) {
   const reviewer = controls.reviewer ?? new OfflineFixtureReviewer(home, fixture);
   const pipeline = qualityPipeline(home, {
-    ...fixture,
+    ...fixtureWorkspace(home, fixture, (sha) => readSource(fixture, sha)),
     artifactPrefix: "e05",
-    snapshot: (sha) => readSource(fixture, sha),
     diff: (sha) => candidateDiff(fixture, sha),
     publish: (run, sha) => publishCandidate(fixture, run.featureId, run.revision, sha),
   }, reviewer);
@@ -90,8 +126,8 @@ export function qualityPipeline(home: string, workspace: QualityWorkspace, revie
       const store = new LocalStore(home);
       try {
         const { plan, policy } = plannerFor(store).approvedForExecution(binding.featureId, binding);
-        if (plan.repository.id !== workspace.repositoryId || plan.repository.baseBranch !== "main"
-          || plan.repository.baseSha !== workspace.baseSha || plan.delivery.strategy !== "single"
+        const checks = workspace.select(plan, policy);
+        if (plan.delivery.strategy !== "single"
           || plan.workItems.length !== 1 || !plan.workItems[0] || plan.workItems[0].id.length > 20) {
           throw new Error("Quality execution requires one work item and the approved disposable fixture base");
         }
@@ -99,15 +135,11 @@ export function qualityPipeline(home: string, workspace: QualityWorkspace, revie
           throw new Error("E05 fixture execution budget exceeds its supported limits");
         }
         const item = plan.workItems[0];
-        const checks = policy.requiredChecks.map(({ id, execution }) => {
-          if (!execution) throw new Error(`Required check ${id} needs an approved executable definition`);
-          return { id, ...execution };
-        });
         if (!checks.length || plan.acceptanceCriteria.some(({ id }) => !checks.some((check) => check.criteria.includes(id)))) {
           throw new Error("Every criterion requires approved executable check coverage");
         }
         return {
-          ...binding, baseSha: workspace.baseSha, itemId: item.id, criteria: plan.acceptanceCriteria,
+          ...binding, baseSha: plan.repository.baseSha, itemId: item.id, criteria: plan.acceptanceCriteria,
           checks, maxRepairCycles: plan.budget.maxRepairCycles,
           activeMs: plan.budget.maxActiveMinutes * 60_000,
         };
@@ -116,22 +148,21 @@ export function qualityPipeline(home: string, workspace: QualityWorkspace, revie
 
     async checks(run: Run, number: number, sha: string, signal: AbortSignal): Promise<CheckResult[]> {
       workspace.diff(sha);
-      const files = workspace.snapshot(sha);
-      const base = workspace.snapshot(run.baseSha);
+      const gateFor = workspace.gates(run, sha);
       const output: CheckResult[] = [];
       for (const check of run.checks) {
         const key = resultPrefix(run, number);
         const name = `${key}-check-${check.id}.json`;
-        const gate = prepareGate(check, base, files);
+        const gate = gateFor(check);
         const found = read<CheckRecord>(run, name);
         if (found) {
           assertCheck(run, sha, check, found.value);
-          const observation = verifyObservation(found.value.observation, gate.verification);
+          const observation = gate.verify(found.value.observation);
           output.push({ ...found.ref, id: check.id, sha, status: observation.status });
           continue;
         }
         signal.throwIfAborted();
-        const observation = await runGate(home, `${run.featureId}/${key}/${check.id}`, gate, signal);
+        const observation = await gate.run(`${run.featureId}/${key}/${check.id}`, signal);
         const ref = save(run, name, { binding: bind(run, sha), checkId: check.id, observation });
         output.push({ ...ref, id: check.id, sha, status: observation.status });
       }
@@ -166,8 +197,7 @@ export function qualityPipeline(home: string, workspace: QualityWorkspace, revie
       const { sha, review, number } = attempt;
       const refs = mapEvidence(run, attempt);
       workspace.diff(sha);
-      const base = workspace.snapshot(run.baseSha);
-      const files = workspace.snapshot(sha);
+      const gateFor = workspace.gates(run, sha);
       for (const check of attempt.checks) {
         const definition = run.checks.find(({ id }) => id === check.id)!;
         const name = `${resultPrefix(run, number)}-check-${check.id}.json`;
@@ -176,7 +206,7 @@ export function qualityPipeline(home: string, workspace: QualityWorkspace, revie
           throw new Error("Passing check artifact is missing or invalid");
         }
         assertCheck(run, sha, definition, saved.value);
-        verifyObservation(saved.value.observation, prepareGate(definition, base, files).verification);
+        gateFor(definition).verify(saved.value.observation);
       }
       const name = `${resultPrefix(run, number)}-review.json`;
       const saved = read<ReviewRecord>(run, name);

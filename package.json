@@ -21,6 +21,8 @@
     "test:e07": "pnpm build && vitest run tests/e07",
     "test:e07:live": "pnpm build && vitest run tests/live/ollama.test.ts",
     "test:e08": "pnpm build && vitest run tests/e08 --no-file-parallelism",
+    "test:e09": "pnpm build && vitest run tests/e09",
+    "e09:worker": "node apps/worker/dist/e09.js",
     "e06:worker": "node apps/worker/dist/e06.js",
     "e07:worker": "node apps/worker/dist/e07.js",
     "e08:worker": "node apps/worker/dist/e08.js",
