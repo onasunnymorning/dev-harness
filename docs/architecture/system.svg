@@ -1,0 +1,177 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 884" width="1240" height="884" role="img" aria-labelledby="title desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="title">Developer Harness system architecture</title>
+  <desc id="desc">A developer uses the dh command line. The command line plans features and controls a Temporal workflow. A trusted worker runs the workflow's activities, which start offline Docker containers, relay model calls, deliver to a mock GitHub API and store evidence in the harness home.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#475569"/>
+    </marker>
+    <style>
+      .zone { stroke-width: 1.5; }
+      .trusted { fill: #eff6ff; stroke: #93c5fd; }
+      .sandbox { fill: #fffbeb; stroke: #f59e0b; stroke-dasharray: 6 4; }
+      .service { fill: #f8fafc; stroke: #94a3b8; }
+      .box { fill: #ffffff; stroke: #64748b; stroke-width: 1.25; }
+      .human { fill: #f5f3ff; stroke: #8b5cf6; stroke-width: 1.5; }
+      .h { font-size: 15px; font-weight: 600; fill: #0f172a; }
+      .t { font-size: 12.5px; fill: #334155; }
+      .z { font-size: 13px; font-weight: 600; }
+      .line { fill: none; stroke: #475569; stroke-width: 1.5; }
+    </style>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1239" height="883" rx="12" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="24" y="36" font-size="20" font-weight="700" fill="#0f172a">Developer Harness: the harness decides, agents propose</text>
+
+  <!-- Human -->
+  <rect class="human" x="24" y="104" width="152" height="96" rx="8"/>
+  <text class="h" x="40" y="134">You</text>
+  <text class="t" x="40" y="156">Describe the feature</text>
+  <text class="t" x="40" y="174">and hold both gates</text>
+
+  <rect class="human" x="24" y="236" width="152" height="64" rx="8"/>
+  <text class="h" x="40" y="262">Gate 1</text>
+  <text class="t" x="40" y="282">Approve the plan</text>
+  <rect class="human" x="24" y="316" width="152" height="64" rx="8"/>
+  <text class="h" x="40" y="342">Gate 2</text>
+  <text class="t" x="40" y="362">Approve the merge</text>
+  <rect class="human" x="24" y="396" width="152" height="64" rx="8"/>
+  <text class="h" x="40" y="422">If blocked</text>
+  <text class="t" x="40" y="442">Retry, replan, cancel</text>
+
+  <!-- Trusted host -->
+  <rect class="zone trusted" x="200" y="60" width="600" height="800" rx="12"/>
+  <text class="z" x="248" y="86" fill="#1d4ed8">Trusted host · one local account</text>
+
+  <rect class="box" x="248" y="104" width="528" height="96" rx="8"/>
+  <text class="h" x="264" y="132">dh CLI</text>
+  <text class="t" x="264" y="154">Plan, run, status, logs, report,</text>
+  <text class="t" x="264" y="172">approve, decide, pause, cancel</text>
+  <rect class="box" x="540" y="120" width="220" height="64" rx="6"/>
+  <text class="h" x="554" y="146">Planning</text>
+  <text class="t" x="554" y="166">Interview, validation, hashing</text>
+
+  <rect class="box" x="248" y="236" width="236" height="64" rx="8"/>
+  <text class="h" x="264" y="262">Temporal server</text>
+  <text class="t" x="264" y="282">Live state, survives restarts</text>
+
+  <rect class="box" x="540" y="236" width="220" height="64" rx="8"/>
+  <text class="h" x="554" y="262">Trusted policy</text>
+  <text class="t" x="554" y="282">Budgets, checks, model routes</text>
+
+  <rect class="box" x="248" y="336" width="528" height="344" rx="8"/>
+  <text class="h" x="264" y="364">Worker</text>
+
+  <rect x="264" y="396" width="220" height="268" rx="6" fill="#dbeafe" stroke="#60a5fa"/>
+  <text class="h" x="280" y="424">Feature workflow</text>
+  <text class="t" x="280" y="446">Deterministic code, no IO</text>
+  <text class="t" x="280" y="482">• Order of the stages</text>
+  <text class="t" x="280" y="506">• Repair limit</text>
+  <text class="t" x="280" y="530">• Active time budget</text>
+  <text class="t" x="280" y="554">• Merge approval gate</text>
+  <text class="t" x="280" y="578">• Blocked decisions</text>
+  <text class="t" x="280" y="602">• Pause and cancel</text>
+
+  <text class="t" x="540" y="384">Activities: all IO</text>
+  <rect class="box" x="540" y="396" width="220" height="44" rx="6"/>
+  <text class="h" x="554" y="415">Propose and repair</text>
+  <text class="t" x="554" y="432">Runs agent, relays model calls</text>
+  <rect class="box" x="540" y="452" width="220" height="44" rx="6"/>
+  <text class="h" x="554" y="471">Check</text>
+  <text class="t" x="554" y="488">Runs every required check</text>
+  <rect class="box" x="540" y="508" width="220" height="44" rx="6"/>
+  <text class="h" x="554" y="527">Review</text>
+  <text class="t" x="554" y="544">Validates structured findings</text>
+  <rect class="box" x="540" y="564" width="220" height="44" rx="6"/>
+  <text class="h" x="554" y="583">Deliver and merge</text>
+  <text class="t" x="554" y="600">Branches, PRs, integration</text>
+  <rect class="box" x="540" y="620" width="220" height="44" rx="6"/>
+  <text class="h" x="554" y="639">Report</text>
+  <text class="t" x="554" y="656">One report per transition</text>
+
+  <rect class="box" x="248" y="720" width="528" height="124" rx="8"/>
+  <text class="h" x="264" y="746">Harness home</text>
+  <text class="t" x="376" y="746">~/.developer-harness, outside every repository</text>
+  <rect x="264" y="762" width="116" height="66" rx="6" fill="#ecfdf5" stroke="#34d399"/>
+  <text class="t" x="274" y="790" font-weight="600">Evidence</text>
+  <text class="t" x="274" y="808">Immutable</text>
+  <rect x="392" y="762" width="116" height="66" rx="6" fill="#ecfdf5" stroke="#34d399"/>
+  <text class="t" x="402" y="790" font-weight="600">Metadata</text>
+  <text class="t" x="402" y="808">Plans, index</text>
+  <rect x="520" y="762" width="116" height="66" rx="6" fill="#ecfdf5" stroke="#34d399"/>
+  <text class="t" x="530" y="790" font-weight="600">Model ledger</text>
+  <text class="t" x="530" y="808">Spend, requests</text>
+  <rect x="648" y="762" width="112" height="66" rx="6" fill="#ecfdf5" stroke="#34d399"/>
+  <text class="t" x="658" y="790" font-weight="600">Locks</text>
+  <text class="t" x="658" y="808">One owner each</text>
+
+  <!-- Architect -->
+  <rect class="zone sandbox" x="860" y="60" width="356" height="140" rx="12"/>
+  <text class="z" x="884" y="86" fill="#b45309">Untrusted · offline Docker container</text>
+  <rect class="box" x="884" y="120" width="308" height="64" rx="6"/>
+  <text class="h" x="898" y="146">Architect</text>
+  <text class="t" x="898" y="166">Drafts the plan. No tools, empty workspace</text>
+
+  <!-- Models -->
+  <rect class="zone service" x="860" y="216" width="356" height="120" rx="12"/>
+  <text class="z" x="884" y="242" fill="#475569">Model endpoints · through the host relay only</text>
+  <rect class="box" x="884" y="256" width="148" height="64" rx="6"/>
+  <text class="h" x="898" y="282">Ollama</text>
+  <text class="t" x="898" y="302">Local, pinned model</text>
+  <rect class="box" x="1044" y="256" width="148" height="64" rx="6"/>
+  <text class="h" x="1058" y="282">Cloud mocks</text>
+  <text class="t" x="1058" y="302">OpenAI, Anthropic</text>
+
+  <!-- Sandboxes -->
+  <rect class="zone sandbox" x="860" y="352" width="356" height="248" rx="12"/>
+  <text class="z" x="884" y="380" fill="#b45309">Untrusted · offline Docker containers</text>
+  <rect class="box" x="884" y="396" width="308" height="44" rx="6"/>
+  <text class="h" x="898" y="415">Coding agent</text>
+  <text class="t" x="898" y="432">OpenCode edits a snapshot of the source</text>
+  <rect class="box" x="884" y="452" width="148" height="44" rx="6"/>
+  <text class="h" x="898" y="471">Verifier</text>
+  <text class="t" x="898" y="488">Approved assertions</text>
+  <rect class="box" x="1044" y="452" width="148" height="44" rx="6"/>
+  <text class="h" x="1058" y="471">Candidate</text>
+  <text class="t" x="1058" y="488">Code under test</text>
+  <rect class="box" x="884" y="508" width="308" height="44" rx="6"/>
+  <text class="h" x="898" y="527">Reviewer</text>
+  <text class="t" x="898" y="544">Reads the diff, cannot write</text>
+  <text class="t" x="884" y="572">No network, host mounts or capabilities.</text>
+  <text class="t" x="884" y="589">Limits on memory, CPU, processes and time.</text>
+
+  <!-- Delivery target -->
+  <rect class="zone service" x="860" y="616" width="356" height="120" rx="12"/>
+  <text class="z" x="884" y="642" fill="#475569">Delivery target · disposable fixture</text>
+  <rect class="box" x="884" y="656" width="148" height="64" rx="6"/>
+  <text class="h" x="898" y="682">GitHub mock</text>
+  <text class="t" x="898" y="702">PRs, CI, merge</text>
+  <rect class="box" x="1044" y="656" width="148" height="64" rx="6"/>
+  <text class="h" x="1058" y="682">Git repository</text>
+  <text class="t" x="1058" y="702">Branches, main</text>
+
+  <!-- Legend -->
+  <rect x="860" y="764" width="20" height="14" rx="3" fill="#eff6ff" stroke="#93c5fd"/>
+  <text class="t" x="890" y="776">Trusted: makes every decision and every write</text>
+  <rect x="860" y="790" width="20" height="14" rx="3" fill="#fffbeb" stroke="#f59e0b" stroke-dasharray="4 3"/>
+  <text class="t" x="890" y="802">Untrusted: output is data until verified</text>
+  <rect x="860" y="816" width="20" height="14" rx="3" fill="#f8fafc" stroke="#94a3b8"/>
+  <text class="t" x="890" y="828">Service on this machine, reached by the worker</text>
+  <rect x="860" y="842" width="20" height="14" rx="3" fill="#f5f3ff" stroke="#8b5cf6"/>
+  <text class="t" x="890" y="854">Human decision</text>
+
+  <!-- Connections -->
+  <path d="M100 200 V236 M100 300 V316 M100 380 V396" fill="none" stroke="#8b5cf6" stroke-width="1.5"/>
+  <path class="line" d="M176 152 H244" marker-end="url(#arrow)"/>
+  <path class="line" d="M366 200 V232" marker-end="url(#arrow)"/>
+  <path class="line" d="M366 304 V332" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <path class="line" d="M650 236 V188" marker-end="url(#arrow)"/>
+  <path class="line" d="M760 152 H880" marker-end="url(#arrow)"/>
+  <path class="line" d="M484 530 H536" marker-end="url(#arrow)"/>
+  <path class="line" d="M760 408 H830 V288 H880" marker-end="url(#arrow)"/>
+  <path class="line" d="M760 426 H880" marker-end="url(#arrow)"/>
+  <path class="line" d="M760 474 H880" marker-end="url(#arrow)"/>
+  <path class="line" d="M760 530 H880" marker-end="url(#arrow)"/>
+  <path class="line" d="M760 586 H830 V688 H880" marker-end="url(#arrow)"/>
+  <path class="line" d="M512 680 V716" marker-end="url(#arrow)"/>
+  <path class="line" d="M248 180 H224 V782 H244" marker-end="url(#arrow)"/>
+</svg>
