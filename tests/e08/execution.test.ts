@@ -79,8 +79,12 @@ it("delivers a real local CLI improvement and recovers checkpoints, PRs and noti
     api.behavior.createFault = "hold-after";
     const first = runtime.worker(test, queue, "checkpoint");
     await runtime.cli(test, "run", binding.featureId, "--task-queue", queue);
+    const progress = () => {
+      const report = reports().at(-1)?.report;
+      return `${first.logs()}\nLast report: ${JSON.stringify(report && { phase: report.phase, reason: report.reason, activeMs: report.activeMs })}`;
+    };
     const checkpointLog = await until(first.logs,
-      (logs) => /E08 checkpoint persisted|Workflow failed/.test(logs), first.logs, 85_000);
+      (logs) => /E08 checkpoint persisted|Workflow failed/.test(logs), progress, 85_000);
     expect(checkpointLog).toContain("E08 checkpoint persisted");
     const head = git.branch(work);
     expect(head).toBeDefined();
