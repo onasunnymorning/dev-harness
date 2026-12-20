@@ -1,0 +1,14 @@
+{
+  "name": "@dh/contracts",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./dist/index.js",
+    "./canonical": "./dist/canonical.js",
+    "./redaction": "./dist/redaction.js"
+  },
+  "dependencies": {
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  }
+}

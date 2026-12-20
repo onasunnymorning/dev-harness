@@ -1,0 +1,7 @@
+{
+  "name": "@dh/storage",
+  "private": true,
+  "type": "module",
+  "exports": "./dist/index.js",
+  "dependencies": { "@dh/contracts": "workspace:*" }
+}
